@@ -24,14 +24,19 @@
 
 #include "AnticheatMgr.h"
 #include "BanMgr.h"
+#include "ByteConverter.h"
 #include "Chat.h"
+#include "Configuration/Config.h"
+#include "DatabaseEnv.h"
 #include "Log.h"
 #include "MapMgr.h"
+#include "Opcodes.h"
 #include "Player.h"
-#include "Configuration/Config.h"
 #include "SpellAuras.h"
-#include "DatabaseEnv.h"
+#include "WorldPacket.h"
+#include "WorldSession.h"
 #include "WorldSessionMgr.h"
+#include <cstring>
 
 std::string modulestring = "anticheat";
 constexpr auto LANG_ANTICHEAT_ALERT = 1;
@@ -42,7 +47,123 @@ constexpr auto LANG_ANTICHEAT_BG_EXPLOIT = 5;
 constexpr auto LANG_ANTICHEAT_COUNTERMEASURE = 6;
 
 // Time between server sends acknowledgement, and client is actually acknowledged
-constexpr auto ALLOWED_ACK_LAG = 2000;
+constexpr uint32 ALLOWED_ACK_LAG = 2000;
+
+namespace
+{
+    constexpr uint16 GetExpectedAckOpcode(uint16 serverOpcode)
+    {
+        switch (serverOpcode)
+        {
+            case SMSG_FORCE_WALK_SPEED_CHANGE:
+                return CMSG_FORCE_WALK_SPEED_CHANGE_ACK;
+            case SMSG_FORCE_RUN_SPEED_CHANGE:
+                return CMSG_FORCE_RUN_SPEED_CHANGE_ACK;
+            case SMSG_FORCE_RUN_BACK_SPEED_CHANGE:
+                return CMSG_FORCE_RUN_BACK_SPEED_CHANGE_ACK;
+            case SMSG_FORCE_SWIM_SPEED_CHANGE:
+                return CMSG_FORCE_SWIM_SPEED_CHANGE_ACK;
+            case SMSG_FORCE_SWIM_BACK_SPEED_CHANGE:
+                return CMSG_FORCE_SWIM_BACK_SPEED_CHANGE_ACK;
+            case SMSG_FORCE_TURN_RATE_CHANGE:
+                return CMSG_FORCE_TURN_RATE_CHANGE_ACK;
+            case SMSG_FORCE_PITCH_RATE_CHANGE:
+                return CMSG_FORCE_PITCH_RATE_CHANGE_ACK;
+            case SMSG_FORCE_FLIGHT_SPEED_CHANGE:
+                return CMSG_FORCE_FLIGHT_SPEED_CHANGE_ACK;
+            case SMSG_FORCE_FLIGHT_BACK_SPEED_CHANGE:
+                return CMSG_FORCE_FLIGHT_BACK_SPEED_CHANGE_ACK;
+            case SMSG_FORCE_MOVE_ROOT:
+                return CMSG_FORCE_MOVE_ROOT_ACK;
+            case SMSG_FORCE_MOVE_UNROOT:
+                return CMSG_FORCE_MOVE_UNROOT_ACK;
+            case SMSG_MOVE_KNOCK_BACK:
+                return CMSG_MOVE_KNOCK_BACK_ACK;
+            case SMSG_MOVE_FEATHER_FALL:
+            case SMSG_MOVE_NORMAL_FALL:
+                return CMSG_MOVE_FEATHER_FALL_ACK;
+            case SMSG_MOVE_SET_HOVER:
+            case SMSG_MOVE_UNSET_HOVER:
+                return CMSG_MOVE_HOVER_ACK;
+            case SMSG_MOVE_SET_CAN_FLY:
+            case SMSG_MOVE_UNSET_CAN_FLY:
+                return CMSG_MOVE_SET_CAN_FLY_ACK;
+            case SMSG_MOVE_WATER_WALK:
+            case SMSG_MOVE_LAND_WALK:
+                return CMSG_MOVE_WATER_WALK_ACK;
+            case SMSG_MOVE_GRAVITY_ENABLE:
+                return CMSG_MOVE_GRAVITY_ENABLE_ACK;
+            case SMSG_MOVE_GRAVITY_DISABLE:
+                return CMSG_MOVE_GRAVITY_DISABLE_ACK;
+            case SMSG_MOVE_SET_COLLISION_HGT:
+                return CMSG_MOVE_SET_COLLISION_HGT_ACK;
+            default:
+                return 0;
+        }
+    }
+
+    constexpr bool IsTrackedAckOpcode(uint16 clientOpcode)
+    {
+        switch (clientOpcode)
+        {
+            case CMSG_FORCE_WALK_SPEED_CHANGE_ACK:
+            case CMSG_FORCE_RUN_SPEED_CHANGE_ACK:
+            case CMSG_FORCE_RUN_BACK_SPEED_CHANGE_ACK:
+            case CMSG_FORCE_SWIM_SPEED_CHANGE_ACK:
+            case CMSG_FORCE_SWIM_BACK_SPEED_CHANGE_ACK:
+            case CMSG_FORCE_TURN_RATE_CHANGE_ACK:
+            case CMSG_FORCE_PITCH_RATE_CHANGE_ACK:
+            case CMSG_FORCE_FLIGHT_SPEED_CHANGE_ACK:
+            case CMSG_FORCE_FLIGHT_BACK_SPEED_CHANGE_ACK:
+            case CMSG_FORCE_MOVE_ROOT_ACK:
+            case CMSG_FORCE_MOVE_UNROOT_ACK:
+            case CMSG_MOVE_KNOCK_BACK_ACK:
+            case CMSG_MOVE_FEATHER_FALL_ACK:
+            case CMSG_MOVE_HOVER_ACK:
+            case CMSG_MOVE_SET_CAN_FLY_ACK:
+            case CMSG_MOVE_WATER_WALK_ACK:
+            case CMSG_MOVE_GRAVITY_ENABLE_ACK:
+            case CMSG_MOVE_GRAVITY_DISABLE_ACK:
+            case CMSG_MOVE_SET_COLLISION_HGT_ACK:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    bool ReadPackedGuidAndCounter(WorldPacket const& packet, ObjectGuid& guid, uint32& counter)
+    {
+        std::size_t const size = packet.size();
+        if (size < 1 + sizeof(uint32))
+            return false;
+
+        uint8 const* data = packet.contents();
+        uint8 const mask = data[0];
+        std::size_t pos = 1;
+        uint64 rawGuid = 0;
+
+        for (uint8 i = 0; i < 8; ++i)
+        {
+            if (mask & (1u << i))
+            {
+                if (pos >= size)
+                    return false;
+
+                rawGuid |= static_cast<uint64>(data[pos++]) << (i * 8);
+            }
+        }
+
+        if (pos + sizeof(uint32) > size)
+            return false;
+
+        uint32 rawCounter = 0;
+        std::memcpy(&rawCounter, data + pos, sizeof(uint32));
+        EndianConvert(rawCounter);
+        guid.Set(rawGuid);
+        counter = rawCounter;
+        return true;
+    }
+}
 
 enum Spells : uint32
 {
@@ -62,34 +183,56 @@ enum Spells : uint32
 
 AnticheatMgr::AnticheatMgr()
 {
-    _opackorders =
-    {
-        { SMSG_FORCE_WALK_SPEED_CHANGE, CMSG_FORCE_WALK_SPEED_CHANGE_ACK },
-        { SMSG_FORCE_RUN_SPEED_CHANGE, CMSG_FORCE_RUN_SPEED_CHANGE_ACK },
-        { SMSG_FORCE_RUN_BACK_SPEED_CHANGE, CMSG_FORCE_RUN_BACK_SPEED_CHANGE_ACK },
-        { SMSG_FORCE_SWIM_SPEED_CHANGE, CMSG_FORCE_SWIM_SPEED_CHANGE_ACK },
-        { SMSG_FORCE_SWIM_BACK_SPEED_CHANGE, CMSG_FORCE_SWIM_BACK_SPEED_CHANGE_ACK },
-        { SMSG_FORCE_TURN_RATE_CHANGE, CMSG_FORCE_TURN_RATE_CHANGE_ACK },
-        { SMSG_FORCE_PITCH_RATE_CHANGE, CMSG_FORCE_PITCH_RATE_CHANGE_ACK },
-        { SMSG_FORCE_FLIGHT_SPEED_CHANGE, CMSG_FORCE_FLIGHT_SPEED_CHANGE_ACK },
-        { SMSG_FORCE_FLIGHT_BACK_SPEED_CHANGE, CMSG_FORCE_FLIGHT_BACK_SPEED_CHANGE_ACK },
-        { SMSG_FORCE_MOVE_ROOT, CMSG_FORCE_MOVE_ROOT_ACK },
-        { SMSG_FORCE_MOVE_UNROOT, CMSG_FORCE_MOVE_UNROOT_ACK },
-        { SMSG_MOVE_KNOCK_BACK, CMSG_MOVE_KNOCK_BACK_ACK },
-        { SMSG_MOVE_FEATHER_FALL, SMSG_MOVE_NORMAL_FALL, CMSG_MOVE_FEATHER_FALL_ACK },
-        { SMSG_MOVE_SET_HOVER, SMSG_MOVE_UNSET_HOVER, CMSG_MOVE_HOVER_ACK },
-        { SMSG_MOVE_SET_CAN_FLY, SMSG_MOVE_UNSET_CAN_FLY, CMSG_MOVE_SET_CAN_FLY_ACK },
-        { SMSG_MOVE_WATER_WALK, SMSG_MOVE_LAND_WALK, CMSG_MOVE_WATER_WALK_ACK },
-        { SMSG_MOVE_SET_CAN_TRANSITION_BETWEEN_SWIM_AND_FLY, SMSG_MOVE_UNSET_CAN_TRANSITION_BETWEEN_SWIM_AND_FLY, CMSG_MOVE_SET_CAN_TRANSITION_BETWEEN_SWIM_AND_FLY_ACK },
-        { SMSG_MOVE_GRAVITY_ENABLE, CMSG_MOVE_GRAVITY_ENABLE_ACK },
-        { SMSG_MOVE_GRAVITY_DISABLE, CMSG_MOVE_GRAVITY_DISABLE_ACK },
-        { SMSG_MOVE_SET_COLLISION_HGT, CMSG_MOVE_SET_COLLISION_HGT_ACK }
-    };
 }
 
 AnticheatMgr::~AnticheatMgr()
 {
     m_Players.clear();
+    for (PlayerOrderBucket& bucket : _orderBuckets)
+    {
+        std::lock_guard<std::mutex> lock(bucket.Mutex);
+        bucket.Players.clear();
+        bucket.PendingCount.store(0, std::memory_order_release);
+    }
+}
+
+void AnticheatMgr::LoadConfig()
+{
+    _enabled.store(sConfigMgr->GetOption<bool>("Anticheat.Enabled", true), std::memory_order_relaxed);
+    _opAckOrderHackEnabled.store(
+        sConfigMgr->GetOption<bool>("Anticheat.OpAckOrderHack", true), std::memory_order_relaxed);
+    _enabledOnGmAccounts.store(
+        sConfigMgr->GetOption<bool>("Anticheat.EnabledOnGmAccounts", false), std::memory_order_relaxed);
+    _writeLog.store(sConfigMgr->GetOption<bool>("Anticheat.WriteLog", true), std::memory_order_relaxed);
+
+    if (!IsOpAckTrackingEnabled())
+    {
+        for (PlayerOrderBucket& bucket : _orderBuckets)
+        {
+            if (bucket.PendingCount.load(std::memory_order_acquire) == 0)
+                continue;
+
+            std::lock_guard<std::mutex> lock(bucket.Mutex);
+            bucket.Players.clear();
+            bucket.PendingCount.store(0, std::memory_order_release);
+        }
+    }
+}
+
+bool AnticheatMgr::IsPlayerExemptFromAnticheat(Player const* player) const
+{
+    if (!player || !player->GetSession())
+        return true;
+
+    if (player->GetSession()->IsGMAccount() && !_enabledOnGmAccounts.load(std::memory_order_relaxed))
+        return true;
+
+    return player->IsGameMaster();
+}
+
+PlayerOrderBucket& AnticheatMgr::GetOrderBucket(ObjectGuid guid)
+{
+    return _orderBuckets[guid.GetCounter() & (ORDER_BUCKET_COUNT - 1)];
 }
 
 void AnticheatMgr::DoToAllGMs(std::function<void(Player*)> exec)
@@ -627,11 +770,7 @@ void AnticheatMgr::FlyHackDetection(Player* player, MovementInfo  movementInfo)
 
     if (sConfigMgr->GetOption<bool>("Anticheat.CM.FLYHACK", true))
     {
-        WorldPacket cheater(12);
-        cheater.SetOpcode(SMSG_MOVE_UNSET_CAN_FLY);
-        cheater << player->GetPackGUID();
-        cheater << uint32(0);
-        player->SendMessageToSet(&cheater, true);
+        player->SetCanFly(false);
         if (sConfigMgr->GetOption<bool>("Anticheat.CM.WriteLog", true))
         {
             std::string goXYZ = ".go xyz " + std::to_string(player->GetPositionX()) + " " + std::to_string(player->GetPositionY()) + " " + std::to_string(player->GetPositionZ() + 1.0f) + " " + std::to_string(player->GetMap()->GetId()) + " " + std::to_string(player->GetOrientation());
@@ -1542,6 +1681,8 @@ void AnticheatMgr::HandlePlayerLogin(Player* player)
 
     if (CharacterDatabase.Query("SELECT 0 FROM `daily_players_reports` WHERE `guid` = {};", player->GetGUID().GetCounter()))
         m_Players[player->GetGUID()].SetDailyReportState(true);
+
+    ClearPendingOrders(player->GetGUID());
 }
 
 void AnticheatMgr::HandlePlayerLogout(Player* player)
@@ -1552,62 +1693,218 @@ void AnticheatMgr::HandlePlayerLogout(Player* player)
     CharacterDatabase.Execute("DELETE FROM `players_reports_status` WHERE `guid` = {}", player->GetGUID().GetCounter());
     // Delete not needed data from the memory.
     m_Players.erase(player->GetGUID());
+
+    ClearPendingOrders(player->GetGUID());
+}
+
+void AnticheatMgr::HandlePlayerMapChanged(Player* player)
+{
+    if (!player)
+        return;
+
+    ClearPendingOrders(player->GetGUID());
+}
+
+void AnticheatMgr::ClearPendingOrders(ObjectGuid guid)
+{
+    PlayerOrderBucket& bucket = GetOrderBucket(guid);
+    if (bucket.PendingCount.load(std::memory_order_acquire) == 0)
+        return;
+
+    std::lock_guard<std::mutex> lock(bucket.Mutex);
+    auto itr = bucket.Players.find(guid);
+    if (itr != bucket.Players.end())
+    {
+        uint32 const removed = static_cast<uint32>(itr->second.PendingOrders.size());
+        bucket.Players.erase(itr);
+        if (removed)
+            bucket.PendingCount.fetch_sub(removed, std::memory_order_release);
+    }
 }
 
 void AnticheatMgr::AckUpdate(Player* player, uint32 diff)
 {
-    if (_updateCheckTimer <= diff)
-    {
-        DoActions(player);
-        _updateCheckTimer = 4000;
-    }
-    else
-    {
-        _updateCheckTimer -= diff;
-    }
-}
+    if (!player)
+        return;
 
-void AnticheatMgr::DoActions(Player* player)
-{
-    auto const now = getMSTime();
+    PlayerOrderBucket& bucket = GetOrderBucket(player->GetGUID());
+    if (bucket.PendingCount.load(std::memory_order_acquire) == 0)
+        return;
 
-    for (auto& order : _opackorders)
+    WorldSession* session = player->GetSession();
+    if (!session || session->IsSocketClosed() || session->PlayerLoading() || session->PlayerLogout() ||
+        IsPlayerExemptFromAnticheat(player) || !player->IsInWorld() || player->IsBeingTeleported())
     {
-        if (order.counter > 0 && order.lastRcvd < order.lastSent && (now - order.lastSent) > ALLOWED_ACK_LAG)
+        ClearPendingOrders(player->GetGUID());
+        return;
+    }
+
+    std::vector<PendingMoveOrder> expired;
+    {
+        std::lock_guard<std::mutex> lock(bucket.Mutex);
+        auto itr = bucket.Players.find(player->GetGUID());
+        if (itr == bucket.Players.end())
+            return;
+
+        PlayerOrderState& state = itr->second;
+        if (state.CheckTimer > diff)
         {
-            if (sConfigMgr->GetOption<bool>("Anticheat.WriteLog", true))
+            state.CheckTimer -= diff;
+            return;
+        }
+
+        state.CheckTimer = ACK_CHECK_INTERVAL;
+        uint32 const now = getMSTime();
+        auto orderItr = state.PendingOrders.begin();
+        while (orderItr != state.PendingOrders.end())
+        {
+            if (getMSTimeDiff(orderItr->SentTime, now) > ALLOWED_ACK_LAG)
             {
-                uint32 latency = player->GetSession()->GetLatency();
-                std::string goXYZ = ".go xyz " + std::to_string(player->GetPositionX()) + " " + std::to_string(player->GetPositionY()) + " " + std::to_string(player->GetPositionZ() + 1.0f) + " " + std::to_string(player->GetMap()->GetId()) + " " + std::to_string(player->GetOrientation());
-                LOG_INFO("anticheat.module", "Opcode Manipulation Hack detected player {} ({}) - Latency: {} ms - IP: {} - Cheat Flagged At: {}", player->GetName(), player->GetGUID().ToString(), latency, player->GetSession()->GetRemoteAddress().c_str(), goXYZ);
-                order.counter = 0;
+                expired.push_back(*orderItr);
+                orderItr = state.PendingOrders.erase(orderItr);
             }
-            BuildReport(player, OP_ACK_HACK_REPORT, std::nullopt);
+            else
+                ++orderItr;
         }
-    }
-}
 
-void AnticheatMgr::OrderSent(WorldPacket const* data)
-{
-    for (auto& order : _opackorders)
+        if (!expired.empty())
+            bucket.PendingCount.fetch_sub(static_cast<uint32>(expired.size()), std::memory_order_release);
+
+        if (state.PendingOrders.empty())
+            bucket.Players.erase(itr);
+    }
+
+    if (expired.empty())
+        return;
+
+    bool const writeLog = _writeLog.load(std::memory_order_relaxed);
+    ObjectGuid const activeMoverGuid = player->m_mover ? player->m_mover->GetGUID() : ObjectGuid::Empty;
+    for (PendingMoveOrder const& order : expired)
     {
-        if (order.serverOpcode1 == data->GetOpcode() || order.serverOpcode2 == data->GetOpcode())
+        // A mover no longer present on the client (despawned, out of range, or phased out) cannot ack
+        if (order.MoverGuid != activeMoverGuid && !player->HaveAtClient(order.MoverGuid))
+            continue;
+
+        if (writeLog)
         {
-            order.lastSent = getMSTime();
-            ++order.counter;
+            uint32 latency = session->GetLatency();
+            std::string goXYZ = ".go xyz " + std::to_string(player->GetPositionX()) + " " +
+                std::to_string(player->GetPositionY()) + " " + std::to_string(player->GetPositionZ() + 1.0f) + " " +
+                std::to_string(player->GetMap()->GetId()) + " " + std::to_string(player->GetOrientation());
+            LOG_INFO("anticheat.module",
+                "Opcode Manipulation Hack detected player {} ({}) - Latency: {} ms - IP: {} - Cheat Flagged At: {}",
+                player->GetName(), player->GetGUID().ToString(), latency, session->GetRemoteAddress().c_str(), goXYZ);
+        }
+
+        BuildReport(player, OP_ACK_HACK_REPORT, std::nullopt);
+
+        if (session->IsKicked() || session->IsSocketClosed() || session->PlayerLogout() ||
+            !player->IsInWorld() || player->IsBeingTeleported())
+        {
+            ClearPendingOrders(player->GetGUID());
             break;
         }
     }
 }
 
-void AnticheatMgr::CheckForOrderAck(uint32 opcode)
+void AnticheatMgr::OrderSent(WorldSession* session, WorldPacket const& packet)
 {
-    for (auto& order : _opackorders)
+    uint16 const opcode = packet.GetOpcode();
+    if (opcode == SMSG_NEW_WORLD || opcode == SMSG_TRANSFER_PENDING ||
+        opcode == MSG_MOVE_TELEPORT_ACK || opcode == SMSG_LOGIN_VERIFY_WORLD)
     {
-        if (order.clientResp == opcode)
+        if (session)
+            if (Player* player = session->GetPlayer())
+                ClearPendingOrders(player->GetGUID());
+
+        return;
+    }
+
+    uint16 const expectedAck = GetExpectedAckOpcode(opcode);
+    if (!expectedAck)
+        return;
+
+    if (!session)
+        return;
+
+    if (session->PlayerLoading())
+    {
+        if (Player* player = session->GetPlayer())
+            ClearPendingOrders(player->GetGUID());
+
+        return;
+    }
+
+    if (session->IsSocketClosed() || session->PlayerLogout())
+        return;
+
+    Player* player = session->GetPlayer();
+    if (!player || !player->IsInWorld() || player->IsDuringRemoveFromWorld() ||
+        player->IsBeingTeleported() || !player->m_mover)
+        return;
+
+    if (!IsOpAckTrackingEnabled())
+        return;
+
+    if (IsPlayerExemptFromAnticheat(player))
+        return;
+
+    ObjectGuid targetGuid;
+    uint32 counter = 0;
+    if (!ReadPackedGuidAndCounter(packet, targetGuid, counter))
+        return;
+
+    if (targetGuid != player->m_mover->GetGUID())
+        return;
+
+    PlayerOrderBucket& bucket = GetOrderBucket(player->GetGUID());
+    std::lock_guard<std::mutex> lock(bucket.Mutex);
+    auto& pendingOrders = bucket.Players[player->GetGUID()].PendingOrders;
+    if (pendingOrders.size() >= MAX_PENDING_ORDERS_PER_PLAYER)
+        return;
+
+    pendingOrders.push_back(PendingMoveOrder{ targetGuid, expectedAck, counter, getMSTime() });
+    bucket.PendingCount.fetch_add(1, std::memory_order_release);
+}
+
+void AnticheatMgr::CheckForOrderAck(WorldSession* session, WorldPacket const& packet)
+{
+    uint16 const opcode = packet.GetOpcode();
+    if (!IsTrackedAckOpcode(opcode))
+        return;
+
+    if (!session)
+        return;
+
+    Player* player = session->GetPlayer();
+    if (!player)
+        return;
+
+    PlayerOrderBucket& bucket = GetOrderBucket(player->GetGUID());
+    if (bucket.PendingCount.load(std::memory_order_acquire) == 0)
+        return;
+
+    ObjectGuid guid;
+    uint32 counter = 0;
+    if (!ReadPackedGuidAndCounter(packet, guid, counter))
+        return;
+
+    std::lock_guard<std::mutex> lock(bucket.Mutex);
+    auto itr = bucket.Players.find(player->GetGUID());
+    if (itr == bucket.Players.end())
+        return;
+
+    auto& pendingOrders = itr->second.PendingOrders;
+    for (auto orderItr = pendingOrders.begin(); orderItr != pendingOrders.end(); ++orderItr)
+    {
+        if (orderItr->ExpectedAckOpcode == opcode && orderItr->MoverGuid == guid && orderItr->Counter == counter)
         {
-            --order.counter;
-            break;
+            pendingOrders.erase(orderItr);
+            bucket.PendingCount.fetch_sub(1, std::memory_order_release);
+            if (pendingOrders.empty())
+                bucket.Players.erase(itr);
+
+            return;
         }
     }
 }
