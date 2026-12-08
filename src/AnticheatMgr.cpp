@@ -770,11 +770,7 @@ void AnticheatMgr::FlyHackDetection(Player* player, MovementInfo  movementInfo)
 
     if (sConfigMgr->GetOption<bool>("Anticheat.CM.FLYHACK", true))
     {
-        WorldPacket cheater(12);
-        cheater.SetOpcode(SMSG_MOVE_UNSET_CAN_FLY);
-        cheater << player->GetPackGUID();
-        cheater << uint32(0);
-        player->SendMessageToSet(&cheater, true);
+        player->SetCanFly(false);
         if (sConfigMgr->GetOption<bool>("Anticheat.CM.WriteLog", true))
         {
             std::string goXYZ = ".go xyz " + std::to_string(player->GetPositionX()) + " " + std::to_string(player->GetPositionY()) + " " + std::to_string(player->GetPositionZ() + 1.0f) + " " + std::to_string(player->GetMap()->GetId()) + " " + std::to_string(player->GetOrientation());
