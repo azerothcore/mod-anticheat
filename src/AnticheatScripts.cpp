@@ -22,14 +22,15 @@
  *SOFTWARE.
  */
 
-#include "Config.h"
-#include "AnticheatMgr.h"
-#include "Object.h"
+#include "AnticheatScripts.h"
 #include "AccountMgr.h"
+#include "AnticheatMgr.h"
 #include "Chat.h"
+#include "Config.h"
+#include "GameTime.h"
+#include "Object.h"
 #include "Player.h"
 #include "Timer.h"
-#include "GameTime.h"
 #include "WorldSessionMgr.h"
 
 Seconds resetTime = 0s;
@@ -38,7 +39,13 @@ Seconds lastIterationPlayer = GameTime::GetUptime() + 30s; //TODO: change 30 sec
 class AnticheatPlayerScript : public PlayerScript
 {
 public:
-    AnticheatPlayerScript() : PlayerScript("AnticheatPlayerScript", { PLAYERHOOK_ON_LOGOUT, PLAYERHOOK_ON_LOGIN, PLAYERHOOK_ON_UPDATE }) { }
+    AnticheatPlayerScript() : PlayerScript("AnticheatPlayerScript",
+    {
+        PLAYERHOOK_ON_LOGOUT,
+        PLAYERHOOK_ON_LOGIN,
+        PLAYERHOOK_ON_MAP_CHANGED,
+        PLAYERHOOK_ON_UPDATE
+    }) { }
 
     void OnPlayerLogout(Player* player) override
     {
@@ -53,9 +60,14 @@ public:
             ChatHandler(player->GetSession()).PSendSysMessage("This server is running an Anticheat Module.");
     }
 
+    void OnPlayerMapChanged(Player* player) override
+    {
+        sAnticheatMgr->HandlePlayerMapChanged(player);
+    }
+
     void OnPlayerUpdate(Player* player, uint32 diff) override
     {
-        if (sConfigMgr->GetOption<bool>("Anticheat.OpAckOrderHack", true) && sConfigMgr->GetOption<bool>("Anticheat.Enabled", true))
+        if (sAnticheatMgr->IsOpAckTrackingEnabled())
             sAnticheatMgr->AckUpdate(player, diff);
     }
 };
@@ -90,6 +102,7 @@ public:
 
     void OnAfterConfigLoad(bool /* reload */) override // unusued parameter
     {
+        sAnticheatMgr->LoadConfig();
         LOG_INFO("module", "AnticheatModule Loaded.");
     }
 
@@ -111,9 +124,32 @@ public:
     }
 };
 
+class AnticheatServerScript : public ServerScript
+{
+public:
+    AnticheatServerScript() : ServerScript("AnticheatServerScript",
+    {
+        SERVERHOOK_CAN_PACKET_SEND,
+        SERVERHOOK_CAN_PACKET_RECEIVE
+    }) { }
+
+    bool CanPacketSend(WorldSession* session, WorldPacket const& packet) override
+    {
+        sAnticheatMgr->OrderSent(session, packet);
+        return true;
+    }
+
+    bool CanPacketReceive(WorldSession* session, WorldPacket const& packet) override
+    {
+        sAnticheatMgr->CheckForOrderAck(session, packet);
+        return true;
+    }
+};
+
 void startAnticheatScripts()
 {
     new AnticheatWorldScript();
     new AnticheatPlayerScript();
     new AnticheatMovementHandlerScript();
+    new AnticheatServerScript();
 }
