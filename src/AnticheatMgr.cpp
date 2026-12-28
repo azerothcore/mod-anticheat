@@ -31,6 +31,7 @@
 #include "Configuration/Config.h"
 #include "SpellAuras.h"
 #include "DatabaseEnv.h"
+#include "WorldConfig.h"
 #include "WorldSessionMgr.h"
 
 std::string modulestring = "anticheat";
