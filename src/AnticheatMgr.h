@@ -32,9 +32,12 @@
 #include "Chat.h"
 #include "ObjectGuid.h"
 #include "EventEmitter.h"
+#include <atomic>
 
 class Player;
 class AnticheatData;
+class WorldPacket;
+class WorldSession;
 
 enum ReportTypes : uint8
 {
@@ -95,6 +98,12 @@ class AnticheatMgr
         void SavePlayerDataDaily(Player* player);
         void HandlePlayerLogin(Player* player);
         void HandlePlayerLogout(Player* player);
+        void UpdateKnockbackConfig();
+        [[nodiscard]] bool IsAntiKnockBackEnabled() const { return _kbEnabled.load(std::memory_order_relaxed); }
+        void KnockbackUpdate(Player* player);
+        void ResetKnockbackState(Player* player);
+        void OnPacketSent(WorldSession* session, WorldPacket const& packet);
+        void OnPacketReceived(WorldSession* session, WorldPacket const& packet);
         void AckUpdate(Player* player, uint32 diff);
         void DoActions(Player* player);
 
@@ -126,7 +135,6 @@ class AnticheatMgr
         void WalkOnWaterHackDetection(Player* player, MovementInfo movementInfo);
         void ZAxisHackDetection(Player* player, MovementInfo movementInfo);
         void AntiSwimHackDetection(Player* player, MovementInfo movementInfo, uint32 opcode);
-        void AntiKnockBackHackDetection(Player* player, MovementInfo movementInfo);
         void NoFallDamageDetection(Player* player, MovementInfo movementInfo);
         void BGreport(Player* player, MovementInfo movementInfo);
         void CheckStartPositions(Player* player, MovementInfo movementInfo);
@@ -144,6 +152,9 @@ class AnticheatMgr
         [[nodiscard]] float GetTeleportSkillDistanceInYards(Player* player) const;
         [[nodiscard]] float GetPlayerCurrentSpeedRate(Player* player) const;
         uint32 _updateCheckTimer = 4000;
+        std::atomic<bool> _kbEnabled{false};
+        // How often the check was turned on: a session from before missed messages
+        std::atomic<uint32> _kbEnabledCount{0};
         std::array<Position, PVP_TEAMS_COUNT> _startPosition;
         Position const* GetTeamStartPosition(TeamId teamId) const;
         AnticheatPlayersDataMap m_Players;                        ///< Player data

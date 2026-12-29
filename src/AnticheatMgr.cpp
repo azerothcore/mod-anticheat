@@ -33,6 +33,12 @@
 #include "DatabaseEnv.h"
 #include "WorldConfig.h"
 #include "WorldSessionMgr.h"
+#include "Opcodes.h"
+#include "Optional.h"
+#include "WorldPacket.h"
+#include "WorldSession.h"
+#include <array>
+#include <cstddef>
 
 std::string modulestring = "anticheat";
 constexpr auto LANG_ANTICHEAT_ALERT = 1;
@@ -86,6 +92,7 @@ AnticheatMgr::AnticheatMgr()
         { SMSG_MOVE_GRAVITY_DISABLE, CMSG_MOVE_GRAVITY_DISABLE_ACK },
         { SMSG_MOVE_SET_COLLISION_HGT, CMSG_MOVE_SET_COLLISION_HGT_ACK }
     };
+    UpdateKnockbackConfig();
 }
 
 AnticheatMgr::~AnticheatMgr()
@@ -138,7 +145,6 @@ void AnticheatMgr::StartHackDetection(Player* player, MovementInfo movementInfo,
     {
         AntiSwimHackDetection(player, movementInfo, opcode);
     }
-    AntiKnockBackHackDetection(player, movementInfo);
     NoFallDamageDetection(player, movementInfo);
     if (Battleground* bg = player->GetBattleground())
     {
@@ -1251,31 +1257,271 @@ void AnticheatMgr::AntiSwimHackDetection(Player* player, MovementInfo movementIn
     }
 }
 
-// basic detection
-void AnticheatMgr::AntiKnockBackHackDetection(Player* player, MovementInfo movementInfo)
+// What a message to the client means for an open knock back
+enum KnockbackSentKind : uint8
 {
-    if (!sConfigMgr->GetOption<bool>("Anticheat.AntiKnockBack", true))
+    KB_IGNORE = 0,
+    KB_DROP_GUID, // can make the client forget it, if it is about the own character
+    KB_DROP_ALL,  // can always make the client forget it
+    KB_DESTROY,
+    KB_SEND,
+    KB_SYNC
+};
+
+static constexpr std::array<uint8, NUM_MSG_TYPES> MakeKnockbackSentOpcodes()
+{
+    std::array<uint8, NUM_MSG_TYPES> t{};
+    for (uint16 op : {
+        MSG_MOVE_START_FORWARD, MSG_MOVE_START_BACKWARD, MSG_MOVE_STOP, MSG_MOVE_START_STRAFE_LEFT,
+        MSG_MOVE_START_STRAFE_RIGHT, MSG_MOVE_STOP_STRAFE, MSG_MOVE_START_ASCEND, MSG_MOVE_START_DESCEND,
+        MSG_MOVE_STOP_ASCEND, MSG_MOVE_JUMP, MSG_MOVE_START_TURN_LEFT, MSG_MOVE_START_TURN_RIGHT, MSG_MOVE_STOP_TURN,
+        MSG_MOVE_START_PITCH_UP, MSG_MOVE_START_PITCH_DOWN, MSG_MOVE_STOP_PITCH, MSG_MOVE_SET_RUN_MODE,
+        MSG_MOVE_SET_WALK_MODE, MSG_MOVE_TELEPORT, MSG_MOVE_TELEPORT_ACK, MSG_MOVE_SET_FACING, MSG_MOVE_SET_PITCH,
+        MSG_MOVE_TOGGLE_COLLISION_CHEAT, MSG_MOVE_GRAVITY_CHNG, MSG_MOVE_ROOT, MSG_MOVE_UNROOT, MSG_MOVE_START_SWIM,
+        MSG_MOVE_STOP_SWIM, MSG_MOVE_START_SWIM_CHEAT, MSG_MOVE_STOP_SWIM_CHEAT, MSG_MOVE_HEARTBEAT,
+        MSG_MOVE_FALL_LAND, MSG_MOVE_UPDATE_CAN_FLY, MSG_MOVE_UPDATE_CAN_TRANSITION_BETWEEN_SWIM_AND_FLY,
+        MSG_MOVE_KNOCK_BACK, MSG_MOVE_HOVER, MSG_MOVE_FEATHER_FALL, MSG_MOVE_WATER_WALK, SMSG_CLIENT_CONTROL_UPDATE,
+        SMSG_FORCE_MOVE_ROOT, SMSG_MONSTER_MOVE, SMSG_MONSTER_MOVE_TRANSPORT, SMSG_SPLINE_MOVE_ROOT,
+        SMSG_SPLINE_MOVE_UNROOT, SMSG_SPLINE_MOVE_GRAVITY_DISABLE, SMSG_SPLINE_MOVE_GRAVITY_ENABLE,
+        SMSG_SPLINE_MOVE_FEATHER_FALL, SMSG_SPLINE_MOVE_NORMAL_FALL, SMSG_SPLINE_MOVE_SET_HOVER,
+        SMSG_SPLINE_MOVE_UNSET_HOVER, SMSG_SPLINE_MOVE_WATER_WALK, SMSG_SPLINE_MOVE_LAND_WALK,
+        SMSG_SPLINE_MOVE_START_SWIM, SMSG_SPLINE_MOVE_STOP_SWIM, SMSG_SPLINE_MOVE_SET_RUN_MODE,
+        SMSG_SPLINE_MOVE_SET_WALK_MODE, SMSG_SPLINE_MOVE_SET_FLYING, SMSG_SPLINE_MOVE_UNSET_FLYING })
+        t[op] = KB_DROP_GUID;
+
+    for (uint16 op : { SMSG_TRANSFER_PENDING, SMSG_NEW_WORLD, SMSG_LOGIN_VERIFY_WORLD,
+        SMSG_COMPRESSED_MOVES, SMSG_MULTIPLE_MOVES, SMSG_MULTIPLE_PACKETS })
+        t[op] = KB_DROP_ALL;
+
+    t[SMSG_DESTROY_OBJECT] = KB_DESTROY;
+    t[SMSG_MOVE_KNOCK_BACK] = KB_SEND;
+    t[SMSG_TIME_SYNC_REQ] = KB_SYNC;
+    return t;
+}
+
+static constexpr auto KnockbackSentOpcodes = MakeKnockbackSentOpcodes();
+
+static Optional<ObjectGuid> ReadPackedGuid(WorldPacket const& packet, std::size_t& pos)
+{
+    if (pos >= packet.size())
+        return std::nullopt;
+
+    uint8 const mask = packet.read<uint8>(pos++);
+    uint64 guid = 0;
+    for (uint8 i = 0; i < 8; ++i)
+    {
+        if (!(mask & (1u << i)))
+            continue;
+
+        if (pos >= packet.size())
+            return std::nullopt;
+
+        guid |= uint64(packet.read<uint8>(pos++)) << (i * 8);
+    }
+
+    return ObjectGuid(guid);
+}
+
+static Optional<uint32> ReadOwnKnockbackCounter(WorldPacket const& packet, ObjectGuid guid)
+{
+    std::size_t pos = 0;
+    if (ReadPackedGuid(packet, pos) != guid || pos + sizeof(uint32) > packet.size())
+        return std::nullopt;
+
+    return packet.read<uint32>(pos);
+}
+
+// Leave players alone while exempt, disconnected, teleporting, dead, or not moving on their own
+static bool CanAnswerKnockback(Player const* player)
+{
+    WorldSession const* session = player->GetSession();
+    if (!session || session->IsSocketClosed() || player->IsGameMaster() || !player->IsInWorld() ||
+        player->IsAwaitingTeleportAck() || !player->IsAlive() || player->m_mover != player ||
+        !player->IsClientControlled(player) || player->IsInFlight() || player->GetTransport() || player->GetVehicle())
+        return false;
+
+    return !session->IsGMAccount() || sConfigMgr->GetOption<bool>("Anticheat.EnabledOnGmAccounts", false);
+}
+
+static bool ValidateOpenKnockback(Player const* player, KnockbackState& kb, uint32 enabledCount)
+{
+    if (!kb.counter)
+        return false;
+
+    if (!kb.trusted || kb.enabledCount != enabledCount || kb.session != player->GetSession() ||
+        kb.IsAnswered(*kb.counter) || !CanAnswerKnockback(player))
+    {
+        kb.Reset();
+        return false;
+    }
+
+    return true;
+}
+
+void AnticheatMgr::UpdateKnockbackConfig()
+{
+    bool const enabled = sConfigMgr->GetOption<bool>("Anticheat.Enabled", true) &&
+        sConfigMgr->GetOption<bool>("Anticheat.AntiKnockBack", true);
+    // Messages are missed while the check is off, so it starts with the next login of a player
+    if (enabled && !_kbEnabled)
+        ++_kbEnabledCount;
+
+    _kbEnabled = enabled;
+}
+
+void AnticheatMgr::KnockbackUpdate(Player* player)
+{
+    if (IsAntiKnockBackEnabled())
+        if (auto itr = m_Players.find(player->GetGUID()); itr != m_Players.end())
+            ValidateOpenKnockback(player, itr->second.GetKnockbackState(), _kbEnabledCount);
+}
+
+void AnticheatMgr::ResetKnockbackState(Player* player)
+{
+    if (auto itr = m_Players.find(player->GetGUID()); itr != m_Players.end())
+        itr->second.GetKnockbackState().Reset();
+}
+
+// The client answers knock backs and time sync requests in the order they come. A knock back is only reported when it
+// is still open after the client answered request A, sent after the knock back, and request B, sent after that answer.
+// Stages: 0 none, 1 A sent, 2 A answered, 3 B sent.
+void AnticheatMgr::OnPacketSent(WorldSession* session, WorldPacket const& packet)
+{
+    uint16 const opcode = packet.GetOpcode();
+    uint8 const kind = opcode < NUM_MSG_TYPES ? KnockbackSentOpcodes[opcode] : KB_IGNORE;
+    Player* player = kind && session ? session->GetPlayer() : nullptr;
+    if (!player)
         return;
 
-    //if a knockback helper is not passed then we ignore
-    //if player has root state we ignore, knock back does not break root
-    if (!player->CanKnockback() || player->HasUnitState(UNIT_STATE_ROOT))
+    if (kind <= KB_DESTROY && opcode != SMSG_NEW_WORLD)
+    {
+        std::size_t pos = 0;
+        if (kind == KB_DROP_ALL ||
+            (kind == KB_DROP_GUID && ReadPackedGuid(packet, pos) == player->GetGUID()) ||
+            (kind == KB_DESTROY && packet.size() >= sizeof(uint64) &&
+                ObjectGuid(packet.read<uint64>(0)) == player->GetGUID()))
+            ResetKnockbackState(player);
+
+        return;
+    }
+
+    Optional<uint32> const kbCounter = kind == KB_SEND
+        ? ReadOwnKnockbackCounter(packet, player->GetGUID()) : std::nullopt;
+    if ((kind == KB_SEND && !kbCounter) || (kind == KB_SYNC && packet.size() < sizeof(uint32)))
         return;
 
-    ObjectGuid key = player->GetGUID();
+    auto itr = m_Players.find(player->GetGUID());
+    if (itr == m_Players.end())
+        return;
 
-    if (movementInfo.pos == m_Players[key].GetLastMovementInfo().pos)
+    KnockbackState& kb = itr->second.GetKnockbackState();
+    // Only sessions seen since their login are checked: this one took over a character that was still in the world
+    if (kb.session != session)
+        kb.ResetSession(session, _kbEnabledCount, false);
+
+    if (session->IsSocketClosed())
+    {
+        kb.Reset();
+        return;
+    }
+
+    if (opcode == SMSG_NEW_WORLD)
+    {
+        kb.Reset();
+        if (kb.mapChangeOpen)
+            kb.trusted = false;
+
+        kb.mapChangeOpen = true;
+        return;
+    }
+
+    if (kind == KB_SEND)
+    {
+        kb.Reset();
+        kb.counter = *kbCounter;
+        ValidateOpenKnockback(player, kb, _kbEnabledCount);
+        return;
+    }
+
+    uint32 const syncCounter = packet.read<uint32>(0);
+    if (syncCounter == 0)
+    {
+        // The counters start again on every map. When the server did not wait for the client to confirm the map change,
+        // answers from the old map can still arrive.
+        kb.Reset();
+        if (kb.mapChangeOpen)
+            kb.trusted = false;
+    }
+    else if (ValidateOpenKnockback(player, kb, _kbEnabledCount) && (kb.stage == 0 || kb.stage == 2))
+    {
+        ++kb.stage;
+        kb.syncCounter = syncCounter;
+    }
+}
+
+void AnticheatMgr::OnPacketReceived(WorldSession* session, WorldPacket const& packet)
+{
+    uint16 const opcode = packet.GetOpcode();
+    Player* player = (opcode == CMSG_TIME_SYNC_RESP || opcode == CMSG_MOVE_KNOCK_BACK_ACK ||
+        opcode == MSG_MOVE_WORLDPORT_ACK) && session ? session->GetPlayer() : nullptr;
+    if (!player)
+        return;
+
+    Optional<uint32> const ackCounter = opcode == CMSG_MOVE_KNOCK_BACK_ACK
+        ? ReadOwnKnockbackCounter(packet, player->GetGUID()) : std::nullopt;
+    if (opcode == CMSG_MOVE_KNOCK_BACK_ACK && !ackCounter)
+        return;
+
+    auto itr = m_Players.find(player->GetGUID());
+    if (itr == m_Players.end() || itr->second.GetKnockbackState().session != session)
+        return;
+
+    KnockbackState& kb = itr->second.GetKnockbackState();
+    if (opcode == MSG_MOVE_WORLDPORT_ACK)
+    {
+        kb.mapChangeOpen = false;
+        return;
+    }
+
+    if (ackCounter)
+    {
+        // An answer to something never sent does not count, except to the open knock back itself
+        if (*ackCounter >= session->GetOrderCounter() && kb.counter != ackCounter)
+            return;
+
+        if (!kb.highestAck || *ackCounter > *kb.highestAck)
+            kb.highestAck = *ackCounter;
+
+        if (kb.counter && kb.IsAnswered(*kb.counter))
+            kb.Reset();
+
+        return;
+    }
+
+    if (!ValidateOpenKnockback(player, kb, _kbEnabledCount) ||
+        packet.size() < sizeof(uint32) || packet.read<uint32>(0) != kb.syncCounter)
+        return;
+
+    if (kb.stage == 1)
+        kb.stage = 2;
+    else if (kb.stage == 3)
     {
         if (sConfigMgr->GetOption<bool>("Anticheat.WriteLog", true))
         {
-            uint32 latency = player->GetSession()->GetLatency();
-            std::string goXYZ = ".go xyz " + std::to_string(player->GetPositionX()) + " " + std::to_string(player->GetPositionY()) + " " + std::to_string(player->GetPositionZ() + 1.0f) + " " + std::to_string(player->GetMap()->GetId()) + " " + std::to_string(player->GetOrientation());
-            LOG_INFO("anticheat.module", "AnticheatMgr:: Anti-Knock Back - Hack detected player {} ({}) - Latency: {} ms - IP: {} - Cheat Flagged At: {}", player->GetName(), player->GetGUID().ToString(), latency, player->GetSession()->GetRemoteAddress().c_str(), goXYZ);
+            uint32 latency = session->GetLatency();
+            std::string goXYZ = ".go xyz " + std::to_string(player->GetPositionX()) + " " +
+                std::to_string(player->GetPositionY()) + " " + std::to_string(player->GetPositionZ() + 1.0f) + " " +
+                std::to_string(player->GetMap()->GetId()) + " " + std::to_string(player->GetOrientation());
+            LOG_INFO("anticheat.module",
+                "AnticheatMgr:: Anti-Knock Back - Hack detected player {} ({}) - Latency: {} ms - IP: {} - "
+                "Cheat Flagged At: {}",
+                player->GetName(), player->GetGUID().ToString(), latency,
+                session->GetRemoteAddress().c_str(), goXYZ);
         }
-        BuildReport(player, ANTIKNOCK_BACK_HACK_REPORT, movementInfo);
+
+        kb.Reset();
+        BuildReport(player, ANTIKNOCK_BACK_HACK_REPORT, std::nullopt);
     }
-    else if (player->CanKnockback())
-        player->SetCanKnockback(false);
 }
 
 // basic detection
@@ -1539,6 +1785,8 @@ void AnticheatMgr::HandlePlayerLogin(Player* player)
     // we must delete this to prevent errors in case of crash
     CharacterDatabase.Execute("DELETE FROM `players_reports_status` WHERE `guid` = {}", player->GetGUID().GetCounter());
     // we initialize the pos of lastMovementPosition var.
+    m_Players[player->GetGUID()].GetKnockbackState().ResetSession(player->GetSession(), _kbEnabledCount,
+        !player->IsBeingTeleportedFar());
     m_Players[player->GetGUID()].SetPosition(player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), player->GetOrientation(), player->GetMapId());
 
     if (CharacterDatabase.Query("SELECT 0 FROM `daily_players_reports` WHERE `guid` = {};", player->GetGUID().GetCounter()))
