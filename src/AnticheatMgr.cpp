@@ -33,6 +33,7 @@
 #include "Opcodes.h"
 #include "Player.h"
 #include "SpellAuras.h"
+#include "WorldConfig.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
 #include "WorldSessionMgr.h"
