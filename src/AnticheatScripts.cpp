@@ -31,6 +31,14 @@
 #include "Timer.h"
 #include "GameTime.h"
 #include "WorldSessionMgr.h"
+#include "AllGameObjectScript.h"
+#include "AllSpellScript.h"
+#include "Opcodes.h"
+#include "ServerScript.h"
+#include "SharedDefines.h"
+#include "Spell.h"
+#include "SpellInfo.h"
+#include "WorldPacket.h"
 
 Seconds resetTime = 0s;
 Seconds lastIterationPlayer = GameTime::GetUptime() + 30s; //TODO: change 30 secs static to a configurable option
@@ -38,7 +46,14 @@ Seconds lastIterationPlayer = GameTime::GetUptime() + 30s; //TODO: change 30 sec
 class AnticheatPlayerScript : public PlayerScript
 {
 public:
-    AnticheatPlayerScript() : PlayerScript("AnticheatPlayerScript", { PLAYERHOOK_ON_LOGOUT, PLAYERHOOK_ON_LOGIN, PLAYERHOOK_ON_UPDATE }) { }
+    AnticheatPlayerScript() : PlayerScript("AnticheatPlayerScript",
+    {
+        PLAYERHOOK_ON_LOGOUT,
+        PLAYERHOOK_ON_LOGIN,
+        PLAYERHOOK_ON_UPDATE,
+        PLAYERHOOK_ON_MAP_CHANGED,
+        PLAYERHOOK_ON_BEFORE_TELEPORT
+    }) { }
 
     void OnPlayerLogout(Player* player) override
     {
@@ -57,6 +72,18 @@ public:
     {
         if (sConfigMgr->GetOption<bool>("Anticheat.OpAckOrderHack", true) && sConfigMgr->GetOption<bool>("Anticheat.Enabled", true))
             sAnticheatMgr->AckUpdate(player, diff);
+    }
+
+    void OnPlayerMapChanged(Player* player) override
+    {
+        sAnticheatMgr->OnPlayerTeleportOrMapChange(player);
+    }
+
+    bool OnPlayerBeforeTeleport(Player* player, uint32 /*mapid*/, float /*x*/, float /*y*/, float /*z*/,
+        float /*orientation*/, uint32 /*options*/, Unit* /*target*/) override
+    {
+        sAnticheatMgr->OnPlayerTeleportOrMapChange(player);
+        return true;
     }
 };
 
@@ -90,6 +117,7 @@ public:
 
     void OnAfterConfigLoad(bool /* reload */) override // unusued parameter
     {
+        sAnticheatMgr->OnConfigLoad();
         LOG_INFO("module", "AnticheatModule Loaded.");
     }
 
@@ -111,9 +139,75 @@ public:
     }
 };
 
+class AnticheatAllGameObjectScript : public AllGameObjectScript
+{
+public:
+    AnticheatAllGameObjectScript() : AllGameObjectScript("AnticheatAllGameObjectScript") { }
+
+    void OnGameObjectAddWorld(GameObject* go) override
+    {
+        sAnticheatMgr->OnDoorEvent(go, true);
+    }
+
+    void OnGameObjectStateChanged(GameObject* go, uint32 state) override
+    {
+        sAnticheatMgr->OnDoorEvent(go, state != GO_STATE_READY);
+    }
+
+    void OnGameObjectLootStateChanged(GameObject* go, uint32 /*state*/, Unit* /*unit*/) override
+    {
+        sAnticheatMgr->OnDoorEvent(go, false);
+    }
+
+    void OnGameObjectRemoveWorld(GameObject* go) override
+    {
+        sAnticheatMgr->OnGameObjectRemoved(go);
+    }
+};
+
+class AnticheatAllSpellScript : public AllSpellScript
+{
+public:
+    AnticheatAllSpellScript() : AllSpellScript("AnticheatAllSpellScript", { ALLSPELLHOOK_ON_CAST }) { }
+
+    void OnSpellCast(Spell* spell, Unit* /*caster*/, SpellInfo const* spellInfo, bool /*skipCheck*/) override
+    {
+        if (!sAnticheatMgr->IsDoorHackEnabled() || !spell || !spellInfo ||
+            !spellInfo->HasEffect(SPELL_EFFECT_OPEN_LOCK))
+            return;
+
+        sAnticheatMgr->OnOpenLockSpellCast(spell);
+    }
+};
+
+class AnticheatServerScript : public ServerScript
+{
+public:
+    AnticheatServerScript() : ServerScript("AnticheatServerScript", { SERVERHOOK_ON_PACKET_SENT }) { }
+
+    void OnPacketSent(WorldSession* session, WorldPacket const& packet) override
+    {
+        if (!sAnticheatMgr->IsDoorHackEnabled())
+            return;
+
+        uint16 const opcode = packet.GetOpcode();
+        if (opcode != SMSG_GAMEOBJECT_CUSTOM_ANIM && opcode != SMSG_GAMEOBJECT_DESPAWN_ANIM)
+            return;
+
+        if (!session || packet.size() < sizeof(uint64))
+            return;
+
+        sAnticheatMgr->OnDoorPacketSent(session, ObjectGuid(packet.read<uint64>(0)),
+            opcode == SMSG_GAMEOBJECT_DESPAWN_ANIM);
+    }
+};
+
 void startAnticheatScripts()
 {
     new AnticheatWorldScript();
     new AnticheatPlayerScript();
     new AnticheatMovementHandlerScript();
+    new AnticheatAllGameObjectScript();
+    new AnticheatAllSpellScript();
+    new AnticheatServerScript();
 }

@@ -335,6 +335,9 @@ public:
             if (uint32 op_ack_reports = sAnticheatMgr->GetTypeReports(guid, OP_ACK_HACK_REPORT))
                 handler->PSendSysMessage(lineTemplate_u, sAnticheatMgr->GetReportNameFromReportType(OP_ACK_HACK_REPORT), op_ack_reports);
 
+            if (uint32 door_reports = sAnticheatMgr->GetTypeReports(guid, DOOR_HACK_REPORT))
+                handler->PSendSysMessage(lineTemplate_u, sAnticheatMgr->GetReportNameFromReportType(DOOR_HACK_REPORT), door_reports);
+
             return true;
         }
 

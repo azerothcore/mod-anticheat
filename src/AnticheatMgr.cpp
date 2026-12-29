@@ -33,6 +33,98 @@
 #include "DatabaseEnv.h"
 #include "WorldConfig.h"
 #include "WorldSessionMgr.h"
+#include "Battleground.h"
+#include "CellImpl.h"
+#include "GameObject.h"
+#include "GameObjectModel.h"
+#include "GameTime.h"
+#include "GridNotifiers.h"
+#include "GridNotifiersImpl.h"
+#include "Map.h"
+#include "ModelIgnoreFlags.h"
+#include "MoveSpline.h"
+#include "ObjectMgr.h"
+#include "ObjectVisibilityContainer.h"
+#include "Opcodes.h"
+#include "Position.h"
+#include "Spell.h"
+#include "SpellInfo.h"
+#include "Timer.h"
+#include "UnitDefines.h"
+#include "World.h"
+#include "WorldSession.h"
+#include <G3D/Quat.h>
+#include <G3D/Ray.h>
+#include <G3D/Vector3.h>
+#include <algorithm>
+#include <cmath>
+#include <list>
+#include <mutex>
+#include <shared_mutex>
+
+namespace
+{
+    constexpr Milliseconds DOOR_STATE_GRACE = 30s;
+
+    bool IsDoorObjectType(GameObject const* go)
+    {
+        GameobjectTypes const type = go->GetGoType();
+        return type == GAMEOBJECT_TYPE_DOOR || type == GAMEOBJECT_TYPE_TRAPDOOR;
+    }
+
+    float AngleDiff(float a, float b)
+    {
+        float const diff = Position::NormalizeOrientation(a - b);
+        return diff > static_cast<float>(M_PI) ? 2.0f * static_cast<float>(M_PI) - diff : diff;
+    }
+
+    AnticheatData::DoorSnapshot MakeDoorSnapshot(GameObject const* go)
+    {
+        return {
+            go->GetPhaseMask(),
+            static_cast<uint8>(go->GetGoState()),
+            go->GetUInt32Value(GAMEOBJECT_FLAGS),
+            go->GetDisplayId(),
+            go->GetObjectScale(),
+            go->GetPositionX(),
+            go->GetPositionY(),
+            go->GetPositionZ(),
+            go->GetOrientation(),
+            go->m_model && go->m_model->isEnabled()
+        };
+    }
+
+    bool IsTrackableClosedDoor(Player const* player, GameObject const* go)
+    {
+        if (!IsDoorObjectType(go) || !go->isSpawned() || go->GetGoState() != GO_STATE_READY ||
+            go->GetOwnerGUID() || go->GetTransport() || !go->InSamePhase(player) ||
+            go->GetDisplayId() != go->GetGOInfo()->displayId ||
+            go->GetVisibilityRange() < 80.0f ||
+            (go->GetUInt32Value(GAMEOBJECT_FLAGS) & 0x80) != 0 ||
+            go->m_invisibility.GetFlags() != 0 || go->m_stealth.GetFlags() != 0 ||
+            !go->m_model || !go->m_model->isEnabled() || go->m_model->IsMapObject())
+            return false;
+
+        G3D::Vector3 const goPos(go->GetPositionX(), go->GetPositionY(), go->GetPositionZ());
+        if ((go->m_model->GetPosition() - goPos).squaredLength() > 0.01f)
+            return false;
+
+        G3D::Quat const& rot = go->GetWorldRotation();
+        if (std::fabs(rot.x) > 0.001f || std::fabs(rot.y) > 0.001f)
+            return false;
+
+        float const rotYaw = std::atan2(2.0f * rot.w * rot.z, rot.w * rot.w - rot.z * rot.z);
+        if (AngleDiff(rotYaw, go->GetOrientation()) > 0.01f)
+            return false;
+
+        float const scale = go->GetObjectScale();
+        if (scale <= 0.001f || std::fabs(scale - go->GetGOInfo()->size) > 0.001f ||
+            (go->GetGoType() == GAMEOBJECT_TYPE_TRAPDOOR && std::fabs(scale - 1.0f) > 0.001f))
+            return false;
+
+        return true;
+    }
+}
 
 std::string modulestring = "anticheat";
 constexpr auto LANG_ANTICHEAT_ALERT = 1;
@@ -107,17 +199,34 @@ void AnticheatMgr::StartHackDetection(Player* player, MovementInfo movementInfo,
     if (!sConfigMgr->GetOption<bool>("Anticheat.Enabled", true))
         return;
 
-    if (player->IsGameMaster())
-        return;
-
     ObjectGuid key = player->GetGUID();
 
-    if (player->IsInFlight() || player->GetTransport() || player->GetVehicle())
+    if (player->IsGameMaster())
     {
-        m_Players[key].SetLastInformations(movementInfo, opcode, player->GetMapId(), GetPlayerCurrentSpeedRate(player));
+        if (_detectDoorHack.load(std::memory_order_relaxed))
+            if (auto itr = m_Players.find(key); itr != m_Players.end())
+                itr->second.ResetDoorState();
+
         return;
     }
 
+    if (player->IsInFlight() || player->GetTransport() || player->GetVehicle())
+    {
+        AnticheatData& data = m_Players[key];
+        if (data.GetLastMapId() != player->GetMapId() || data.GetLastInstanceId() != player->GetInstanceId() ||
+            data.GetLastSession() != player->GetSession())
+        {
+            data.SetLastInstanceId(player->GetInstanceId());
+            data.SetLastSession(player->GetSession());
+            data.SetLastLagTime(GameTime::GetGameTimeMS());
+        }
+
+        data.SetLastInformations(movementInfo, opcode, player->GetMapId(), GetPlayerCurrentSpeedRate(player));
+        data.ResetDoorState();
+        return;
+    }
+
+    DoorHackDetection(player, movementInfo, opcode);
     TeleportHackDetection(player, movementInfo);
     SpeedHackDetection(player, movementInfo);
     FlyHackDetection(player, movementInfo);
@@ -191,6 +300,8 @@ const char* AnticheatMgr::GetReportNameFromReportType(ReportTypes reportType)
             return "Op Ack";
         case COUNTER_MEASURES_REPORT:
             return "Unknown counter measure";   // Synful-Syn: That is silly. It should not be part of the ReportTypes enum because a counter measure is not a hack.
+        case DOOR_HACK_REPORT:
+            return "Door";
         default:
             return "Unknown";
     }
@@ -230,6 +341,8 @@ uint32 AnticheatMgr::GetAlertFrequencyConfigFromReportType(ReportTypes reportTyp
             return std::max(1u, sConfigMgr->GetOption<uint32>("Anticheat.AlertFrequency.OpAck", 1));
         case COUNTER_MEASURES_REPORT:
             return std::max(1u, sConfigMgr->GetOption<uint32>("Anticheat.AlertFrequency.CounterMeasure", 5));
+        case DOOR_HACK_REPORT:
+            return std::max(1u, sConfigMgr->GetOption<uint32>("Anticheat.AlertFrequency.Door", 1));
         default:
             return 1;
     }
@@ -269,6 +382,8 @@ uint32 AnticheatMgr::GetMinimumReportInChatThresholdConfigFromReportType(ReportT
             return std::max(1u, sConfigMgr->GetOption<uint32>("Anticheat.ReportInChatThreshold.Min.OpAck", 1));
         case COUNTER_MEASURES_REPORT:
             return std::max(1u, sConfigMgr->GetOption<uint32>("Anticheat.ReportInChatThreshold.Min.CounterMeasure", 50));
+        case DOOR_HACK_REPORT:
+            return std::max(1u, sConfigMgr->GetOption<uint32>("Anticheat.ReportInChatThreshold.Min.Door", 1));
         default:
             return 1;
     }
@@ -308,6 +423,8 @@ uint32 AnticheatMgr::GetMaximumReportInChatThresholdConfigFromReportType(ReportT
             return std::max(1u, sConfigMgr->GetOption<uint32>("Anticheat.ReportInChatThreshold.Max.OpAck", 60));
         case COUNTER_MEASURES_REPORT:
             return std::max(1u, sConfigMgr->GetOption<uint32>("Anticheat.ReportInChatThreshold.Max.CounterMeasure", 60));
+        case DOOR_HACK_REPORT:
+            return std::max(1u, sConfigMgr->GetOption<uint32>("Anticheat.ReportInChatThreshold.Max.Door", 60));
         default:
             return 80;
     }
@@ -1324,6 +1441,479 @@ void AnticheatMgr::NoFallDamageDetection(Player* player, MovementInfo movementIn
     }
 }
 
+void AnticheatMgr::OnConfigLoad()
+{
+    bool const enabled = sConfigMgr->GetOption<bool>("Anticheat.Enabled", true) &&
+        sConfigMgr->GetOption<bool>("Anticheat.DetectDoorHack", false);
+    if (!enabled)
+    {
+        _detectDoorHack.store(false, std::memory_order_release);
+        std::unique_lock lock(_doorStateMutex);
+        _doorEvents.clear();
+        return;
+    }
+
+    if (!sWorld->getBoolConfig(CONFIG_CHECK_GOBJECT_LOS))
+        LOG_WARN("anticheat.module",
+            "Anticheat.DetectDoorHack is enabled, but CheckGameObjectLoS is 0 in worldserver.conf.");
+
+    if (!_detectDoorHack.load(std::memory_order_relaxed))
+    {
+        int64 const nowMs = GameTime::GetGameTimeMS().count();
+        int64 const prevMs = _doorHackEnabledTimeMs.load(std::memory_order_relaxed);
+        _doorHackEnabledTimeMs.store(std::max(nowMs, prevMs + 1), std::memory_order_relaxed);
+        _detectDoorHack.store(true, std::memory_order_release);
+    }
+}
+
+void AnticheatMgr::OnPlayerTeleportOrMapChange(Player* player)
+{
+    if (!_detectDoorHack.load(std::memory_order_relaxed) || !player)
+        return;
+
+    if (auto itr = m_Players.find(player->GetGUID()); itr != m_Players.end())
+    {
+        itr->second.ResetDoorState();
+        itr->second.SetLastLagTime(GameTime::GetGameTimeMS());
+    }
+}
+
+void AnticheatMgr::MarkDoorEvent(DoorKey const& key, bool blockUntilStateChange, bool clearBlock,
+    GameObject const* mustBeInWorld)
+{
+    Milliseconds const now = GameTime::GetGameTimeMS();
+    std::unique_lock lock(_doorStateMutex);
+    if (!_detectDoorHack.load(std::memory_order_relaxed) || (mustBeInWorld && !mustBeInWorld->IsInWorld()))
+        return;
+
+    auto [itr, inserted] = _doorEvents.try_emplace(key, DoorEvent{ now, blockUntilStateChange });
+    if (!inserted)
+    {
+        itr->second.lastEventTime = now;
+        if (blockUntilStateChange)
+            itr->second.blockedUntilStateChange = true;
+        else if (clearBlock)
+            itr->second.blockedUntilStateChange = false;
+    }
+}
+
+void AnticheatMgr::OnDoorEvent(GameObject const* go, bool clearBlock)
+{
+    if (!_detectDoorHack.load(std::memory_order_relaxed) || !go || !go->IsInWorld() || !IsDoorObjectType(go))
+        return;
+
+    MarkDoorEvent({ go->GetMapId(), go->GetInstanceId(), go->GetGUID() }, false, clearBlock, go);
+}
+
+void AnticheatMgr::OnGameObjectRemoved(GameObject const* go)
+{
+    if (!_detectDoorHack.load(std::memory_order_relaxed) || !go || !IsDoorObjectType(go))
+        return;
+
+    std::unique_lock lock(_doorStateMutex);
+    _doorEvents.erase({ go->GetMapId(), go->GetInstanceId(), go->GetGUID() });
+}
+
+void AnticheatMgr::OnOpenLockSpellCast(Spell const* spell)
+{
+    if (!_detectDoorHack.load(std::memory_order_relaxed) || !spell)
+        return;
+
+    if (GameObject const* go = spell->m_targets.GetGOTarget())
+    {
+        if (go->IsInWorld() && IsDoorObjectType(go) && go->GetGoState() == GO_STATE_READY)
+            MarkDoorEvent({ go->GetMapId(), go->GetInstanceId(), go->GetGUID() }, true, false, go);
+        return;
+    }
+
+    // Area open-lock spell without an explicit GO target: block all closed doors near the caster.
+    WorldObject* caster = spell->GetCaster();
+    if (!caster || !caster->IsInWorld() || !caster->FindMap())
+        return;
+
+    float const radius = std::max(spell->GetSpellInfo()->GetMaxRange(true), 50.0f);
+    std::list<GameObject*> doors;
+    auto check = [](GameObject const* go) -> bool
+    {
+        return go->IsInWorld() && IsDoorObjectType(go) && go->GetGoState() == GO_STATE_READY;
+    };
+    Acore::GameObjectListSearcher<decltype(check)> searcher(caster, doors, check);
+    Cell::VisitObjects(caster, searcher, radius);
+    for (GameObject const* go : doors)
+        MarkDoorEvent({ go->GetMapId(), go->GetInstanceId(), go->GetGUID() }, true, false, go);
+}
+
+void AnticheatMgr::OnDoorPacketSent(WorldSession const* session, ObjectGuid guid, bool blockUntilStateChange)
+{
+    if (!_detectDoorHack.load(std::memory_order_relaxed) || !session || !guid.IsGameObject())
+        return;
+
+    GameObjectTemplate const* info = sObjectMgr->GetGameObjectTemplate(guid.GetEntry());
+    if (!info || (info->type != GAMEOBJECT_TYPE_DOOR && info->type != GAMEOBJECT_TYPE_TRAPDOOR))
+        return;
+
+    Player const* player = session->GetPlayer();
+    if (!player || !player->IsInWorld())
+        return;
+
+    MarkDoorEvent({ player->GetMapId(), player->GetInstanceId(), guid }, blockUntilStateChange, false);
+}
+
+void AnticheatMgr::RefreshSeenDoors(Player const* player, AnticheatData& data, Milliseconds now) const
+{
+    data.SetLastDoorRefreshTime(now);
+    VisibleWorldObjectsMap const* visibleMap = player->GetObjectVisibilityContainer().GetVisibleWorldObjectsMap();
+    if (!visibleMap)
+    {
+        data.ClearSeenDoors();
+        return;
+    }
+
+    auto& seenDoors = data.GetSeenDoors();
+    std::erase_if(seenDoors, [&](AnticheatData::SeenDoor& entry)
+    {
+        auto const itr = visibleMap->find(entry.guid);
+        if (itr == visibleMap->end())
+            return true;
+
+        GameObject const* go = itr->second->ToGameObject();
+        if (!go || !IsTrackableClosedDoor(player, go) || go->GetExactDistSq(player) > 2500.0f)
+            return true;
+
+        if (AnticheatData::DoorSnapshot const liveSnap = MakeDoorSnapshot(go); entry.snapshot != liveSnap)
+        {
+            entry.snapshot = liveSnap;
+            entry.firstSeenTime = now;
+        }
+        return false;
+    });
+
+    for (auto const& [guid, obj] : *visibleMap)
+    {
+        if (seenDoors.size() >= AnticheatData::MAX_SEEN_DOORS)
+            break;
+
+        if (!guid.IsGameObject())
+            continue;
+
+        GameObject const* go = obj->ToGameObject();
+        if (!go || !IsTrackableClosedDoor(player, go) || go->GetExactDistSq(player) > 2500.0f)
+            continue;
+
+        if (std::any_of(seenDoors.begin(), seenDoors.end(), [&](auto const& e) { return e.guid == guid; }))
+            continue;
+
+        seenDoors.push_back({ guid, MakeDoorSnapshot(go), now });
+    }
+}
+
+bool AnticheatMgr::IsDoorEventBlocking(DoorKey const& key, Milliseconds now, Milliseconds grace) const
+{
+    std::shared_lock lock(_doorStateMutex);
+    auto const itr = _doorEvents.find(key);
+    return itr != _doorEvents.end() &&
+        (itr->second.blockedUntilStateChange || (now - itr->second.lastEventTime) < grace);
+}
+
+// Detect straight-line movement crossing a door that stayed closed and unchanged in this player's view.
+void AnticheatMgr::DoorHackDetection(Player* player, MovementInfo const& movementInfo, uint32 opcode)
+{
+    if (!_detectDoorHack.load(std::memory_order_acquire))
+        return;
+
+    AnticheatData& data = m_Players[player->GetGUID()];
+    Milliseconds const now = GameTime::GetGameTimeMS();
+    Position const& newPos = movementInfo.pos;
+    constexpr uint32 dirMoveFlags = MOVEMENTFLAG_FORWARD | MOVEMENTFLAG_BACKWARD |
+        MOVEMENTFLAG_STRAFE_LEFT | MOVEMENTFLAG_STRAFE_RIGHT;
+    uint32 const dirFlags = movementInfo.GetMovementFlags() & dirMoveFlags;
+    int64 const enabledTimeMs = _doorHackEnabledTimeMs.load(std::memory_order_relaxed);
+    auto resetAnchor = [&]() { data.SetDoorAnchor(newPos, dirFlags); };
+
+    Map* map = player->FindMap();
+    if (!map || map->IsBattleArena())
+    {
+        data.ResetDoorState();
+        return;
+    }
+
+    if (data.GetDoorEnabledTimeMs() != enabledTimeMs)
+    {
+        data.ResetDoorState();
+        data.SetDoorEnabledTimeMs(enabledTimeMs);
+    }
+
+    if (opcode == CMSG_MOVE_KNOCK_BACK_ACK)
+        data.SetInKnockback(true);
+
+    uint32 const phaseMask = player->GetPhaseMask();
+    MovementInfo const& lastMoveInfo = data.GetLastMovementInfo();
+    uint32 const latency = player->GetSession()->GetLatency();
+    Milliseconds const grace = DOOR_STATE_GRACE + Milliseconds(latency * 2);
+
+    // New place (login, reconnect, map/instance/phase change, teleport) or dead/ghost: clear tracked doors.
+    if (data.GetLastPhaseMask() != phaseMask || data.GetLastSession() != player->GetSession() ||
+        data.GetLastMapId() != player->GetMapId() || data.GetLastInstanceId() != player->GetInstanceId() ||
+        lastMoveInfo.time == 0 || data.GetLastMoveServerTime() == 0ms ||
+        lastMoveInfo.pos.GetExactDistSq(player) > 0.01f || lastMoveInfo.pos.GetExactDistSq(&newPos) > 100.0f ||
+        !player->IsAlive() || player->HasPlayerFlag(PLAYER_FLAGS_GHOST) || player->HasGhostAura())
+    {
+        data.SetLastPhaseMask(phaseMask);
+        data.SetLastSession(player->GetSession());
+        data.SetLastInstanceId(player->GetInstanceId());
+        data.SetLastLagTime(now);
+        data.ResetDoorState();
+        resetAnchor();
+        return;
+    }
+
+    constexpr uint32 fallFlags = MOVEMENTFLAG_FALLING | MOVEMENTFLAG_FALLING_FAR;
+    if (data.IsInKnockback())
+    {
+        resetAnchor();
+        if (opcode != CMSG_MOVE_KNOCK_BACK_ACK && !movementInfo.HasMovementFlag(fallFlags))
+            data.SetInKnockback(false);
+
+        return;
+    }
+
+    // Flag high latency, late moving packets or bundled catch-up bursts and hold off for the grace window.
+    Milliseconds const serverDiff = now - data.GetLastMoveServerTime();
+    uint32 const clientTimeDiff = getMSTimeDiff(lastMoveInfo.time, movementInfo.time);
+    bool const wasMoving = lastMoveInfo.HasMovementFlag(MOVEMENTFLAG_MASK_CHANGING_POSITION);
+    bool const displaced = lastMoveInfo.pos.GetExactDistSq(&newPos) > 0.01f;
+    bool const bundledCatchUp = int64(clientTimeDiff) > serverDiff.count() + 500;
+    bool const stalledIdle = !wasMoving && (serverDiff.count() > int64(clientTimeDiff) + 500 || displaced);
+    if (latency > 1000 || bundledCatchUp || (serverDiff > 1000ms && (wasMoving || stalledIdle)))
+    {
+        data.SetLastLagTime(now);
+        resetAnchor();
+        return;
+    }
+
+    if (data.GetLastDoorRefreshTime() == 0ms || (now - data.GetLastDoorRefreshTime()) >= 1000ms)
+        RefreshSeenDoors(player, data, now);
+
+    // Standing still for > 1 s is not a network stall, but still drops the prior anchor to be safe.
+    if (serverDiff > 1000ms)
+    {
+        resetAnchor();
+        return;
+    }
+
+    constexpr uint32 skipMoveFlags = MOVEMENTFLAG_ONTRANSPORT | MOVEMENTFLAG_DISABLE_GRAVITY |
+        MOVEMENTFLAG_SWIMMING | MOVEMENTFLAG_FLYING | MOVEMENTFLAG_ASCENDING | MOVEMENTFLAG_DESCENDING |
+        MOVEMENTFLAG_FALLING_SLOW | MOVEMENTFLAG_HOVER;
+
+    // Reset anchor on non-standard moves, mind control, splines or active grace windows.
+    if (player->IsCharmed() || player->isPossessed() || player->isPossessing() ||
+        player->m_mover != player || (player->m_movedByPlayer && player->m_movedByPlayer != player) ||
+        movementInfo.guid != player->GetGUID() ||
+        player->HasUnitState(UNIT_STATE_LOST_CONTROL) ||
+        (player->movespline && !player->movespline->Finalized()) ||
+        player->HasFeatherFallAura() || player->HasHoverAura() || player->HasFlyAura() ||
+        movementInfo.HasMovementFlag(skipMoveFlags) || lastMoveInfo.HasMovementFlag(skipMoveFlags) ||
+        (data.GetLastLagTime() > 0ms && (now - data.GetLastLagTime()) < grace))
+    {
+        resetAnchor();
+        return;
+    }
+
+    if (Battleground* bg = player->GetBattleground(); bg && bg->GetStatus() < STATUS_IN_PROGRESS)
+    {
+        resetAnchor();
+        return;
+    }
+
+    // Judge a step ending in a direction change with the previous packet's direction, then reset anchor.
+    uint32 const stepDirFlags = lastMoveInfo.GetMovementFlags() & dirMoveFlags;
+    uint32 const anchorDirFlags = data.GetDoorAnchorDirFlags();
+    Position const& anchorPos = data.GetDoorAnchorPos();
+    float distSq = 0.0f;
+    if (!data.HasDoorAnchor() || stepDirFlags == 0 || stepDirFlags != anchorDirFlags ||
+        AngleDiff(newPos.GetOrientation(), anchorPos.GetOrientation()) > 0.2f ||
+        (distSq = anchorPos.GetExactDistSq(&newPos)) > 225.0f)
+    {
+        resetAnchor();
+        return;
+    }
+
+    bool const dirChanged = dirFlags != anchorDirFlags;
+    if (distSq < 0.25f)
+    {
+        if (dirChanged)
+            resetAnchor();
+
+        return;
+    }
+
+    auto const& seenDoors = data.GetSeenDoors();
+    if (seenDoors.empty())
+    {
+        resetAnchor();
+        return;
+    }
+
+    float const collisionHeight = player->GetCollisionHeight();
+    float const chestOffset = collisionHeight * 0.5f;
+    float const fromX = anchorPos.GetPositionX();
+    float const fromY = anchorPos.GetPositionY();
+    float const fromZ = anchorPos.GetPositionZ() + chestOffset;
+    float const toX = newPos.GetPositionX();
+    float const toY = newPos.GetPositionY();
+    float const toZ = newPos.GetPositionZ() + chestOffset;
+
+    if (map->isInLineOfSight(fromX, fromY, fromZ, toX, toY, toZ, phaseMask,
+            LINEOFSIGHT_CHECK_GOBJECT_ALL, VMAP::ModelIgnoreFlags::Nothing))
+    {
+        resetAnchor();
+        return;
+    }
+
+    // Verify horizontal direction matches facing + moving-direction flags (skips sliding along walls/frames).
+    float const dist = std::sqrt(distSq);
+    G3D::Vector3 const start(fromX, fromY, fromZ);
+    G3D::Vector3 const end(toX, toY, toZ);
+    G3D::Vector3 const dir = (end - start) / dist;
+    float const horizLen = std::hypot(dir.x, dir.y);
+    if (horizLen <= 0.1f)
+    {
+        resetAnchor();
+        return;
+    }
+
+    float const cosO = std::cos(anchorPos.GetOrientation());
+    float const sinO = std::sin(anchorPos.GetOrientation());
+    float const fwd = ((stepDirFlags & MOVEMENTFLAG_FORWARD) ? 1.0f : 0.0f) -
+        ((stepDirFlags & MOVEMENTFLAG_BACKWARD) ? 1.0f : 0.0f);
+    float const strafe = ((stepDirFlags & MOVEMENTFLAG_STRAFE_LEFT) ? 1.0f : 0.0f) -
+        ((stepDirFlags & MOVEMENTFLAG_STRAFE_RIGHT) ? 1.0f : 0.0f);
+    float const expX = fwd * cosO - strafe * sinO;
+    float const expY = fwd * sinO + strafe * cosO;
+    float const expLen = std::hypot(expX, expY);
+    G3D::Vector3 const horizDir(dir.x / horizLen, dir.y / horizLen, 0.0f);
+    if (expLen < 0.1f || (horizDir.x * expX + horizDir.y * expY) / expLen < 0.998f)
+    {
+        resetAnchor();
+        return;
+    }
+
+    VisibleWorldObjectsMap const* visibleMap = player->GetObjectVisibilityContainer().GetVisibleWorldObjectsMap();
+    if (!visibleMap)
+    {
+        resetAnchor();
+        return;
+    }
+
+    G3D::Ray const forwardRay(start, dir);
+    G3D::Ray const backwardRay(end, -dir);
+    G3D::Vector3 const sideOffset = G3D::Vector3(-horizDir.y, horizDir.x, 0.0f) * (0.3f + 0.05f * dist);
+    float const horizDist = dist * horizLen;
+    float const lowZ = std::min(anchorPos.GetPositionZ(), newPos.GetPositionZ()) + 0.5f;
+    // Above the highest jump apex (2.15 yd from water, 1.64 yd on land) plus collision height.
+    float const highZ = std::max(anchorPos.GetPositionZ(), newPos.GetPositionZ()) + 2.15f + collisionHeight;
+
+    uint32 const mapId = map->GetId();
+    uint32 const instanceId = map->GetInstanceId();
+    GameObject const* blockedDoor = nullptr;
+    bool keepAnchor = false;
+
+    for (auto const& entry : seenDoors)
+    {
+        if ((now - entry.firstSeenTime) < grace)
+            continue;
+
+        auto const visItr = visibleMap->find(entry.guid);
+        if (visItr == visibleMap->end())
+            continue;
+
+        GameObject const* go = visItr->second->ToGameObject();
+        if (!go || !IsTrackableClosedDoor(player, go) || entry.snapshot != MakeDoorSnapshot(go))
+            continue;
+
+        if (IsDoorEventBlocking({ mapId, instanceId, entry.guid }, now, grace))
+            continue;
+
+        float forwardDist = dist;
+        if (!go->m_model->intersectRay(forwardRay, forwardDist, false, phaseMask, VMAP::ModelIgnoreFlags::Nothing))
+            continue;
+
+        float backwardDist = dist;
+        if (!go->m_model->intersectRay(backwardRay, backwardDist, false, phaseMask, VMAP::ModelIgnoreFlags::Nothing))
+            continue;
+
+        if (forwardDist < 0.25f)
+            continue;
+
+        // Only entering counts: a door may have closed on a player who then walks out of it.
+        float behindDist = 10.0f;
+        if (go->m_model->intersectRay(G3D::Ray(start, -dir), behindDist, true, phaseMask,
+            VMAP::ModelIgnoreFlags::Nothing))
+            continue;
+
+        // Require solid coverage from 0.5 yd above feet up to highZ (skips low/hanging gates and ridges).
+        bool fullHeight = true;
+        for (float z = lowZ; ; z += 0.5f)
+        {
+            bool const last = z >= highZ;
+            float sampleDist = horizDist;
+            G3D::Ray const sampleRay(G3D::Vector3(fromX, fromY, last ? highZ : z), horizDir);
+            if (!go->m_model->intersectRay(sampleRay, sampleDist, true, phaseMask, VMAP::ModelIgnoreFlags::Nothing))
+            {
+                fullHeight = false;
+                break;
+            }
+            if (last)
+                break;
+        }
+        if (!fullHeight)
+            continue;
+
+        if (backwardDist < 0.5f)
+        {
+            keepAnchor = true;
+            continue;
+        }
+
+        float leftDist = dist;
+        if (!go->m_model->intersectRay(G3D::Ray(start - sideOffset, dir), leftDist, true,
+                phaseMask, VMAP::ModelIgnoreFlags::Nothing))
+            continue;
+
+        float rightDist = dist;
+        if (!go->m_model->intersectRay(G3D::Ray(start + sideOffset, dir), rightDist, true,
+                phaseMask, VMAP::ModelIgnoreFlags::Nothing))
+            continue;
+
+        blockedDoor = go;
+        break;
+    }
+
+    if (!blockedDoor)
+    {
+        if (!keepAnchor || dirChanged)
+            resetAnchor();
+
+        return;
+    }
+
+    if (sConfigMgr->GetOption<bool>("Anticheat.WriteLog", true))
+    {
+        std::string goXYZ = ".go xyz " + std::to_string(toX) + " " + std::to_string(toY) + " " +
+            std::to_string(newPos.GetPositionZ() + 1.0f) + " " + std::to_string(mapId) + " " +
+            std::to_string(newPos.GetOrientation());
+        LOG_INFO("anticheat.module",
+            "AnticheatMgr:: Door-Hack detected player {} ({}) through '{}' (entry {}) - Latency: {} ms - IP: {} - "
+            "From: ({}, {}, {}) To: ({}, {}, {}) - Cheat Flagged At: {}",
+            player->GetName(), player->GetGUID().ToString(), blockedDoor->GetName(), blockedDoor->GetEntry(),
+            latency, player->GetSession()->GetRemoteAddress(),
+            fromX, fromY, anchorPos.GetPositionZ(), toX, toY, newPos.GetPositionZ(), goXYZ);
+    }
+
+    BuildReport(player, DOOR_HACK_REPORT, movementInfo);
+    resetAnchor();
+}
+
 void AnticheatMgr::BGreport(Player* player, MovementInfo movementInfo)
 {
     ObjectGuid key = player->GetGUID();
@@ -1540,6 +2130,12 @@ void AnticheatMgr::HandlePlayerLogin(Player* player)
     CharacterDatabase.Execute("DELETE FROM `players_reports_status` WHERE `guid` = {}", player->GetGUID().GetCounter());
     // we initialize the pos of lastMovementPosition var.
     m_Players[player->GetGUID()].SetPosition(player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), player->GetOrientation(), player->GetMapId());
+    m_Players[player->GetGUID()].SetLastPhaseMask(player->GetPhaseMask());
+    m_Players[player->GetGUID()].SetLastMoveServerTime(0ms);
+    m_Players[player->GetGUID()].SetLastSession(player->GetSession());
+    m_Players[player->GetGUID()].SetLastInstanceId(player->GetInstanceId());
+    m_Players[player->GetGUID()].SetLastLagTime(GameTime::GetGameTimeMS());
+    m_Players[player->GetGUID()].ResetDoorState();
 
     if (CharacterDatabase.Query("SELECT 0 FROM `daily_players_reports` WHERE `guid` = {};", player->GetGUID().GetCounter()))
         m_Players[player->GetGUID()].SetDailyReportState(true);
@@ -1616,15 +2212,15 @@ void AnticheatMgr::CheckForOrderAck(uint32 opcode)
 void AnticheatMgr::SavePlayerData(Player* player)
 {
     AnticheatData playerData = m_Players[player->GetGUID()];
-    //                                                               1       2         3            4           5            6                 7                     8             9               10              11                   12           13              14               15                     16                     17                 18                        19
-    CharacterDatabase.Execute("REPLACE INTO players_reports_status (guid,average,total_reports,speed_reports,fly_reports,jump_reports,waterwalk_reports,teleportplane_reports,climb_reports,teleport_reports,ignorecontrol_reports,zaxis_reports,antiswim_reports,gravity_reports,antiknockback_reports,no_fall_damage_reports,op_ack_hack_reports,counter_measures_reports, creation_time) VALUES ({},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{});", player->GetGUID().GetCounter(), playerData.GetAverage(), playerData.GetTotalReports(), playerData.GetTypeReports(SPEED_HACK_REPORT), playerData.GetTypeReports(FLY_HACK_REPORT), playerData.GetTypeReports(JUMP_HACK_REPORT), playerData.GetTypeReports(WALK_WATER_HACK_REPORT), playerData.GetTypeReports(TELEPORT_PLANE_HACK_REPORT), playerData.GetTypeReports(CLIMB_HACK_REPORT), playerData.GetTypeReports(TELEPORT_HACK_REPORT), playerData.GetTypeReports(IGNORE_CONTROL_REPORT), playerData.GetTypeReports(ZAXIS_HACK_REPORT), playerData.GetTypeReports(ANTISWIM_HACK_REPORT), playerData.GetTypeReports(GRAVITY_HACK_REPORT), playerData.GetTypeReports(ANTIKNOCK_BACK_HACK_REPORT), playerData.GetTypeReports(NO_FALL_DAMAGE_HACK_REPORT), playerData.GetTypeReports(OP_ACK_HACK_REPORT), playerData.GetTypeReports(COUNTER_MEASURES_REPORT), playerData.GetCreationTime());
+    //                                                               1       2         3            4           5            6                 7                     8             9               10              11                   12           13              14               15                     16                     17                 18                        19           20
+    CharacterDatabase.Execute("REPLACE INTO players_reports_status (guid,average,total_reports,speed_reports,fly_reports,jump_reports,waterwalk_reports,teleportplane_reports,climb_reports,teleport_reports,ignorecontrol_reports,zaxis_reports,antiswim_reports,gravity_reports,antiknockback_reports,no_fall_damage_reports,op_ack_hack_reports,counter_measures_reports,door_reports, creation_time) VALUES ({},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{});", player->GetGUID().GetCounter(), playerData.GetAverage(), playerData.GetTotalReports(), playerData.GetTypeReports(SPEED_HACK_REPORT), playerData.GetTypeReports(FLY_HACK_REPORT), playerData.GetTypeReports(JUMP_HACK_REPORT), playerData.GetTypeReports(WALK_WATER_HACK_REPORT), playerData.GetTypeReports(TELEPORT_PLANE_HACK_REPORT), playerData.GetTypeReports(CLIMB_HACK_REPORT), playerData.GetTypeReports(TELEPORT_HACK_REPORT), playerData.GetTypeReports(IGNORE_CONTROL_REPORT), playerData.GetTypeReports(ZAXIS_HACK_REPORT), playerData.GetTypeReports(ANTISWIM_HACK_REPORT), playerData.GetTypeReports(GRAVITY_HACK_REPORT), playerData.GetTypeReports(ANTIKNOCK_BACK_HACK_REPORT), playerData.GetTypeReports(NO_FALL_DAMAGE_HACK_REPORT), playerData.GetTypeReports(OP_ACK_HACK_REPORT), playerData.GetTypeReports(COUNTER_MEASURES_REPORT), playerData.GetTypeReports(DOOR_HACK_REPORT), playerData.GetCreationTime());
 }
 
 void AnticheatMgr::SavePlayerDataDaily(Player* player)
 {
     AnticheatData playerData = m_Players[player->GetGUID()];
-    //                                                               1       2         3            4           5            6                 7                     8             9               10              11                   12           13              14               15                     16                     17                 18                        19
-    CharacterDatabase.Execute("REPLACE INTO players_reports_status (guid,average,total_reports,speed_reports,fly_reports,jump_reports,waterwalk_reports,teleportplane_reports,climb_reports,teleport_reports,ignorecontrol_reports,zaxis_reports,antiswim_reports,gravity_reports,antiknockback_reports,no_fall_damage_reports,op_ack_hack_reports,counter_measures_reports, creation_time) VALUES ({},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{});", player->GetGUID().GetCounter(), playerData.GetAverage(), playerData.GetTotalReports(), playerData.GetTypeReports(SPEED_HACK_REPORT), playerData.GetTypeReports(FLY_HACK_REPORT), playerData.GetTypeReports(JUMP_HACK_REPORT), playerData.GetTypeReports(WALK_WATER_HACK_REPORT), playerData.GetTypeReports(TELEPORT_PLANE_HACK_REPORT), playerData.GetTypeReports(CLIMB_HACK_REPORT), playerData.GetTypeReports(TELEPORT_HACK_REPORT), playerData.GetTypeReports(IGNORE_CONTROL_REPORT), playerData.GetTypeReports(ZAXIS_HACK_REPORT), playerData.GetTypeReports(ANTISWIM_HACK_REPORT), playerData.GetTypeReports(GRAVITY_HACK_REPORT), playerData.GetTypeReports(ANTIKNOCK_BACK_HACK_REPORT), playerData.GetTypeReports(NO_FALL_DAMAGE_HACK_REPORT), playerData.GetTypeReports(OP_ACK_HACK_REPORT), playerData.GetTypeReports(COUNTER_MEASURES_REPORT), playerData.GetCreationTime());
+    //                                                               1       2         3            4           5            6                 7                     8             9               10              11                   12           13              14               15                     16                     17                 18                        19           20
+    CharacterDatabase.Execute("REPLACE INTO players_reports_status (guid,average,total_reports,speed_reports,fly_reports,jump_reports,waterwalk_reports,teleportplane_reports,climb_reports,teleport_reports,ignorecontrol_reports,zaxis_reports,antiswim_reports,gravity_reports,antiknockback_reports,no_fall_damage_reports,op_ack_hack_reports,counter_measures_reports,door_reports, creation_time) VALUES ({},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{});", player->GetGUID().GetCounter(), playerData.GetAverage(), playerData.GetTotalReports(), playerData.GetTypeReports(SPEED_HACK_REPORT), playerData.GetTypeReports(FLY_HACK_REPORT), playerData.GetTypeReports(JUMP_HACK_REPORT), playerData.GetTypeReports(WALK_WATER_HACK_REPORT), playerData.GetTypeReports(TELEPORT_PLANE_HACK_REPORT), playerData.GetTypeReports(CLIMB_HACK_REPORT), playerData.GetTypeReports(TELEPORT_HACK_REPORT), playerData.GetTypeReports(IGNORE_CONTROL_REPORT), playerData.GetTypeReports(ZAXIS_HACK_REPORT), playerData.GetTypeReports(ANTISWIM_HACK_REPORT), playerData.GetTypeReports(GRAVITY_HACK_REPORT), playerData.GetTypeReports(ANTIKNOCK_BACK_HACK_REPORT), playerData.GetTypeReports(NO_FALL_DAMAGE_HACK_REPORT), playerData.GetTypeReports(OP_ACK_HACK_REPORT), playerData.GetTypeReports(COUNTER_MEASURES_REPORT), playerData.GetTypeReports(DOOR_HACK_REPORT), playerData.GetCreationTime());
 }
 uint32 AnticheatMgr::GetTotalReports(ObjectGuid guid)
 {
@@ -1651,7 +2247,8 @@ bool AnticheatMgr::MustCheckTempReports(ReportTypes type)
         && type != ANTIKNOCK_BACK_HACK_REPORT
         && type != NO_FALL_DAMAGE_HACK_REPORT
         && type != OP_ACK_HACK_REPORT
-        && type != COUNTER_MEASURES_REPORT;
+        && type != COUNTER_MEASURES_REPORT
+        && type != DOOR_HACK_REPORT;
 }
 
 void AnticheatMgr::BuildReport(Player* player, ReportTypes reportType, Optional<MovementInfo> optMovementInfo)
@@ -1705,8 +2302,8 @@ void AnticheatMgr::BuildReport(Player* player, ReportTypes reportType, Optional<
         if (!m_Players[key].GetDailyReportState())
         {
             AnticheatData playerData = m_Players[player->GetGUID()];
-            //                                                               1       2         3            4           5            6                 7                     8             9               10              11                   12           13              14               15                     16                     17                 18                        19
-            CharacterDatabase.Execute("REPLACE INTO players_reports_status (guid,average,total_reports,speed_reports,fly_reports,jump_reports,waterwalk_reports,teleportplane_reports,climb_reports,teleport_reports,ignorecontrol_reports,zaxis_reports,antiswim_reports,gravity_reports,antiknockback_reports,no_fall_damage_reports,op_ack_hack_reports,counter_measures_reports, creation_time) VALUES ({},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{});", player->GetGUID().GetCounter(), playerData.GetAverage(), playerData.GetTotalReports(), playerData.GetTypeReports(SPEED_HACK_REPORT), playerData.GetTypeReports(FLY_HACK_REPORT), playerData.GetTypeReports(JUMP_HACK_REPORT), playerData.GetTypeReports(WALK_WATER_HACK_REPORT), playerData.GetTypeReports(TELEPORT_PLANE_HACK_REPORT), playerData.GetTypeReports(CLIMB_HACK_REPORT), playerData.GetTypeReports(TELEPORT_HACK_REPORT), playerData.GetTypeReports(IGNORE_CONTROL_REPORT), playerData.GetTypeReports(ZAXIS_HACK_REPORT), playerData.GetTypeReports(ANTISWIM_HACK_REPORT), playerData.GetTypeReports(GRAVITY_HACK_REPORT), playerData.GetTypeReports(ANTIKNOCK_BACK_HACK_REPORT), playerData.GetTypeReports(NO_FALL_DAMAGE_HACK_REPORT), playerData.GetTypeReports(OP_ACK_HACK_REPORT), playerData.GetTypeReports(COUNTER_MEASURES_REPORT), playerData.GetCreationTime());
+            //                                                               1       2         3            4           5            6                 7                     8             9               10              11                   12           13              14               15                     16                     17                 18                        19           20
+            CharacterDatabase.Execute("REPLACE INTO players_reports_status (guid,average,total_reports,speed_reports,fly_reports,jump_reports,waterwalk_reports,teleportplane_reports,climb_reports,teleport_reports,ignorecontrol_reports,zaxis_reports,antiswim_reports,gravity_reports,antiknockback_reports,no_fall_damage_reports,op_ack_hack_reports,counter_measures_reports,door_reports, creation_time) VALUES ({},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{});", player->GetGUID().GetCounter(), playerData.GetAverage(), playerData.GetTotalReports(), playerData.GetTypeReports(SPEED_HACK_REPORT), playerData.GetTypeReports(FLY_HACK_REPORT), playerData.GetTypeReports(JUMP_HACK_REPORT), playerData.GetTypeReports(WALK_WATER_HACK_REPORT), playerData.GetTypeReports(TELEPORT_PLANE_HACK_REPORT), playerData.GetTypeReports(CLIMB_HACK_REPORT), playerData.GetTypeReports(TELEPORT_HACK_REPORT), playerData.GetTypeReports(IGNORE_CONTROL_REPORT), playerData.GetTypeReports(ZAXIS_HACK_REPORT), playerData.GetTypeReports(ANTISWIM_HACK_REPORT), playerData.GetTypeReports(GRAVITY_HACK_REPORT), playerData.GetTypeReports(ANTIKNOCK_BACK_HACK_REPORT), playerData.GetTypeReports(NO_FALL_DAMAGE_HACK_REPORT), playerData.GetTypeReports(OP_ACK_HACK_REPORT), playerData.GetTypeReports(COUNTER_MEASURES_REPORT), playerData.GetTypeReports(DOOR_HACK_REPORT), playerData.GetCreationTime());
             m_Players[key].SetDailyReportState(true);
         }
     }

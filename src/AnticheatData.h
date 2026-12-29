@@ -26,12 +26,44 @@
 #define SC_ACDATA_H
 
 #include "AnticheatMgr.h"
+#include "Duration.h"
+#include "ObjectGuid.h"
+#include "Position.h"
+#include <cstddef>
+#include <vector>
 
-#define MAX_REPORT_TYPES 15
+#define MAX_REPORT_TYPES 16
+
+class WorldSession;
 
 class AnticheatData
 {
 public:
+    static constexpr std::size_t MAX_SEEN_DOORS = 16;
+
+    struct DoorSnapshot
+    {
+        uint32 phaseMask;
+        uint8 goState;
+        uint32 flags;
+        uint32 displayId;
+        float scale;
+        float x;
+        float y;
+        float z;
+        float o;
+        bool collisionEnabled;
+
+        bool operator==(DoorSnapshot const& other) const = default;
+    };
+
+    struct SeenDoor
+    {
+        ObjectGuid guid;
+        DoorSnapshot snapshot;
+        Milliseconds firstSeenTime;
+    };
+
     AnticheatData();
     ~AnticheatData();
 
@@ -74,6 +106,50 @@ public:
 
     [[nodiscard]] bool GetJustUsedMovementSpell() const { return justUsedMovementSpell; }
     void SetJustUsedMovementSpell(bool value) { justUsedMovementSpell = value; }
+
+    [[nodiscard]] uint32 GetLastPhaseMask() const { return lastPhaseMask; }
+    void SetLastPhaseMask(uint32 phaseMask) { lastPhaseMask = phaseMask; }
+
+    [[nodiscard]] Milliseconds GetLastMoveServerTime() const { return lastMoveServerTime; }
+    void SetLastMoveServerTime(Milliseconds time) { lastMoveServerTime = time; }
+
+    [[nodiscard]] Milliseconds GetLastLagTime() const { return lastLagTime; }
+    void SetLastLagTime(Milliseconds time) { lastLagTime = time; }
+
+    [[nodiscard]] WorldSession const* GetLastSession() const { return lastSession; }
+    void SetLastSession(WorldSession const* session) { lastSession = session; }
+
+    [[nodiscard]] uint32 GetLastInstanceId() const { return lastInstanceId; }
+    void SetLastInstanceId(uint32 instanceId) { lastInstanceId = instanceId; }
+
+    [[nodiscard]] Milliseconds GetLastDoorRefreshTime() const { return lastDoorRefreshTime; }
+    void SetLastDoorRefreshTime(Milliseconds time) { lastDoorRefreshTime = time; }
+
+    [[nodiscard]] int64 GetDoorEnabledTimeMs() const { return doorEnabledTimeMs; }
+    void SetDoorEnabledTimeMs(int64 enabledTimeMs) { doorEnabledTimeMs = enabledTimeMs; }
+
+    [[nodiscard]] std::vector<SeenDoor>& GetSeenDoors() { return seenDoors; }
+    [[nodiscard]] std::vector<SeenDoor> const& GetSeenDoors() const { return seenDoors; }
+    void ClearSeenDoors() { seenDoors.clear(); lastDoorRefreshTime = 0ms; }
+
+    [[nodiscard]] Position const& GetDoorAnchorPos() const { return doorAnchorPos; }
+    [[nodiscard]] uint32 GetDoorAnchorDirFlags() const { return doorAnchorDirFlags; }
+    [[nodiscard]] bool HasDoorAnchor() const { return hasDoorAnchor; }
+    void SetDoorAnchor(Position const& pos, uint32 dirFlags)
+    {
+        doorAnchorPos = pos;
+        doorAnchorDirFlags = dirFlags;
+        hasDoorAnchor = true;
+    }
+    void ResetDoorState()
+    {
+        ClearSeenDoors();
+        hasDoorAnchor = false;
+        inKnockback = false;
+    }
+
+    [[nodiscard]] bool IsInKnockback() const { return inKnockback; }
+    void SetInKnockback(bool value) { inKnockback = value; }
 private:
     uint32 lastOpcode;
     MovementInfo lastMovementInfo;
@@ -87,6 +163,18 @@ private:
     uint32 tempReportsTimer[MAX_REPORT_TYPES];
     bool hasDailyReport;
     bool justUsedMovementSpell;
+    uint32 lastPhaseMask;
+    Milliseconds lastMoveServerTime;
+    Milliseconds lastLagTime;
+    WorldSession const* lastSession;
+    uint32 lastInstanceId;
+    Milliseconds lastDoorRefreshTime;
+    int64 doorEnabledTimeMs;
+    std::vector<SeenDoor> seenDoors;
+    Position doorAnchorPos;
+    uint32 doorAnchorDirFlags;
+    bool hasDoorAnchor;
+    bool inKnockback;
 };
 
 #endif

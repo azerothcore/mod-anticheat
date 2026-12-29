@@ -23,6 +23,7 @@
  */
 
 #include "AnticheatData.h"
+#include "GameTime.h"
 
 AnticheatData::AnticheatData()
 {
@@ -39,6 +40,16 @@ AnticheatData::AnticheatData()
     creationTime = 0;
     hasDailyReport = false;
     justUsedMovementSpell = false;
+    lastPhaseMask = 0;
+    lastMoveServerTime = 0ms;
+    lastLagTime = 0ms;
+    lastSession = nullptr;
+    lastInstanceId = 0;
+    lastDoorRefreshTime = 0ms;
+    doorEnabledTimeMs = 0;
+    doorAnchorDirFlags = 0;
+    hasDoorAnchor = false;
+    inKnockback = false;
 }
 
 AnticheatData::~AnticheatData()
@@ -51,6 +62,7 @@ void AnticheatData::SetLastInformations(MovementInfo movementInfo, uint32 opcode
     SetLastOpcode(opcode);
     SetLastMapId(mapId);
     SetLastSpeedRate(speedRate);
+    SetLastMoveServerTime(GameTime::GetGameTimeMS());
 }
 
 void AnticheatData::SetDailyReportState(bool b)

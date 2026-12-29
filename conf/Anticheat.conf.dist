@@ -61,6 +61,8 @@ Anticheat.ReportInChatThreshold.Min.OpAck = 1
 Anticheat.ReportInChatThreshold.Max.OpAck = 60
 Anticheat.ReportInChatThreshold.Min.CounterMeasure = 50
 Anticheat.ReportInChatThreshold.Max.CounterMeasure = 60
+Anticheat.ReportInChatThreshold.Min.Door = 1
+Anticheat.ReportInChatThreshold.Max.Door = 60
 
 #     Anticheat.AlertFrequency.[Report type]
 #       Description: When a player triggers an alert, its report type count will increase.
@@ -82,6 +84,7 @@ Anticheat.AlertFrequency.Antiknockback = 1
 Anticheat.AlertFrequency.NoFallDamage = 1
 Anticheat.AlertFrequency.OpAck = 1
 Anticheat.AlertFrequency.CounterMeasure = 5
+Anticheat.AlertFrequency.Door = 1
 
 #     Anticheat.LoginMessage
 #       Description: Enable login message "This server is running an Anticheat module."
@@ -122,6 +125,15 @@ Anticheat.AntiKnockBack = 1
 Anticheat.NoFallDamage = 1
 Anticheat.DetectBGStartHack = 1
 Anticheat.OpAckOrderHack = 1
+
+#     Anticheat.DetectDoorHack
+#       Description: Detects players moving through closed doors or trapdoors (skipped in arenas;
+#                    a door must stay closed and unchanged in the player's view for 30 s).
+#                    Requires CheckGameObjectLoS = 1 in worldserver.conf.
+#       Default:    0 - (Disabled)
+#                   1 - (Enabled)
+
+Anticheat.DetectDoorHack = 0
 
 #     Anticheat.StricterFlyHackCheck
 #       Description: Checks moveflag ascending (may give false positives)
