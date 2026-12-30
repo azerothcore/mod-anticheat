@@ -128,8 +128,10 @@ Anticheat.OpAckOrderHack = 1
 
 #     Anticheat.DetectDoorHack
 #       Description: Detects players moving through closed doors or trapdoors (skipped in arenas;
-#                    a door must stay closed and unchanged in the player's view for 30 s).
+#                    a door must stay closed and unchanged in the player's view for 30 s with
+#                    at least 10 s of active client movement).
 #                    Requires CheckGameObjectLoS = 1 in worldserver.conf.
+#                    Restart the server after enabling it: changes to doors are only tracked while it is on.
 #       Default:    0 - (Disabled)
 #                   1 - (Enabled)
 

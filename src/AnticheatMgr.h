@@ -110,7 +110,7 @@ class AnticheatMgr
         void OnDoorEvent(GameObject const* go, bool clearBlock);
         void OnGameObjectRemoved(GameObject const* go);
         void OnOpenLockSpellCast(Spell const* spell);
-        void OnDoorPacketSent(WorldSession const* session, ObjectGuid guid, bool blockUntilStateChange);
+        void OnDoorPacketSent(WorldSession const* session, ObjectGuid guid);
         void AckUpdate(Player* player, uint32 diff);
         void DoActions(Player* player);
 
@@ -183,8 +183,7 @@ class AnticheatMgr
             bool blockedUntilStateChange;
         };
 
-        void MarkDoorEvent(DoorKey const& key, bool blockUntilStateChange, bool clearBlock,
-            GameObject const* mustBeInWorld = nullptr);
+        void MarkDoorEvent(DoorKey const& key, bool blockUntilStateChange, bool clearBlock);
         void RefreshSeenDoors(Player const* player, AnticheatData& data, Milliseconds now) const;
         [[nodiscard]] bool IsDoorEventBlocking(DoorKey const& key, Milliseconds now, Milliseconds grace) const;
 

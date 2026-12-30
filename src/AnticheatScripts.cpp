@@ -197,8 +197,7 @@ public:
         if (!session || packet.size() < sizeof(uint64))
             return;
 
-        sAnticheatMgr->OnDoorPacketSent(session, ObjectGuid(packet.read<uint64>(0)),
-            opcode == SMSG_GAMEOBJECT_DESPAWN_ANIM);
+        sAnticheatMgr->OnDoorPacketSent(session, ObjectGuid(packet.read<uint64>(0)));
     }
 };
 

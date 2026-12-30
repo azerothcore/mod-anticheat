@@ -29,6 +29,7 @@
 #include "Duration.h"
 #include "ObjectGuid.h"
 #include "Position.h"
+#include <atomic>
 #include <cstddef>
 #include <vector>
 
@@ -44,15 +45,11 @@ public:
     struct DoorSnapshot
     {
         uint32 phaseMask;
-        uint8 goState;
         uint32 flags;
-        uint32 displayId;
-        float scale;
         float x;
         float y;
         float z;
         float o;
-        bool collisionEnabled;
 
         bool operator==(DoorSnapshot const& other) const = default;
     };
@@ -62,6 +59,7 @@ public:
         ObjectGuid guid;
         DoorSnapshot snapshot;
         Milliseconds firstSeenTime;
+        Milliseconds firstSeenRunTime;
     };
 
     AnticheatData();
@@ -128,8 +126,17 @@ public:
     [[nodiscard]] int64 GetDoorEnabledTimeMs() const { return doorEnabledTimeMs; }
     void SetDoorEnabledTimeMs(int64 enabledTimeMs) { doorEnabledTimeMs = enabledTimeMs; }
 
+    [[nodiscard]] Milliseconds GetClientRunTime() const { return clientRunTime; }
+    void AddClientRunTime(Milliseconds diff) { clientRunTime += diff; }
+
+    void MarkDoorResetPending() { doorResetPending.store(true, std::memory_order_release); }
+    [[nodiscard]] bool ConsumeDoorResetPending()
+    {
+        return doorResetPending.load(std::memory_order_acquire) &&
+            doorResetPending.exchange(false, std::memory_order_acq_rel);
+    }
+
     [[nodiscard]] std::vector<SeenDoor>& GetSeenDoors() { return seenDoors; }
-    [[nodiscard]] std::vector<SeenDoor> const& GetSeenDoors() const { return seenDoors; }
     void ClearSeenDoors() { seenDoors.clear(); lastDoorRefreshTime = 0ms; }
 
     [[nodiscard]] Position const& GetDoorAnchorPos() const { return doorAnchorPos; }
@@ -169,12 +176,14 @@ private:
     WorldSession const* lastSession;
     uint32 lastInstanceId;
     Milliseconds lastDoorRefreshTime;
+    Milliseconds clientRunTime;
     int64 doorEnabledTimeMs;
     std::vector<SeenDoor> seenDoors;
     Position doorAnchorPos;
     uint32 doorAnchorDirFlags;
     bool hasDoorAnchor;
     bool inKnockback;
+    std::atomic<bool> doorResetPending;
 };
 
 #endif
