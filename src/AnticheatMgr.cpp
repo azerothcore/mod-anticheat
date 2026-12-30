@@ -1663,7 +1663,8 @@ void AnticheatMgr::DropUnseenDoors(Player const* player)
     AnticheatData& data = itr->second;
     VisibleWorldObjectsMap const* visibleMap = player->GetObjectVisibilityContainer().GetVisibleWorldObjectsMap();
     if (!visibleMap || player->GetSeer() != player || player->GetGuidValue(PLAYER_FARSIGHT) ||
-        player->GetCinematicMgr().IsOnCinematic() || data.GetLastPhaseMask() != player->GetPhaseMask())
+        player->GetFarSightDistance() || player->GetCinematicMgr().GetActiveCinematicCamera() ||
+        data.GetLastPhaseMask() != player->GetPhaseMask())
     {
         data.ClearSeenDoors();
         return;
@@ -1838,12 +1839,6 @@ void AnticheatMgr::DoorHackDetection(Player* player, MovementInfo const& movemen
     }
 
     auto const& seenDoors = data.GetSeenDoors();
-    if (seenDoors.empty())
-    {
-        resetAnchor();
-        return;
-    }
-
     Milliseconds const runTime = data.GetClientRunTime();
     auto isKnownLongEnough = [&](AnticheatData::SeenDoor const& entry)
     {
