@@ -94,7 +94,6 @@ namespace
             case CMSG_MOVE_FEATHER_FALL_ACK:
             case CMSG_MOVE_WATER_WALK_ACK:
             case CMSG_MOVE_SET_CAN_FLY_ACK:
-            case CMSG_MOVE_SET_CAN_TRANSITION_BETWEEN_SWIM_AND_FLY_ACK:
             case CMSG_MOVE_GRAVITY_DISABLE_ACK:
             case CMSG_MOVE_GRAVITY_ENABLE_ACK:
                 return true;
@@ -1619,10 +1618,13 @@ void AnticheatMgr::RefreshSeenDoors(Player const* player, AnticheatData& data, M
             return true;
 
         GameObject const* go = itr->second->ToGameObject();
-        if (!go || !IsTrackableClosedDoor(player, go) || go->GetExactDistSq(player) > 2500.0f)
+        if (!go || go->GetExactDistSq(player) > 2500.0f || !IsTrackableClosedDoor(player, go))
             return true;
 
-        if (AnticheatData::DoorSnapshot const liveSnap = MakeDoorSnapshot(go); entry.snapshot != liveSnap)
+        // A door that was used in the meantime starts again: the client may still have to show it
+        AnticheatData::DoorSnapshot const liveSnap = MakeDoorSnapshot(go);
+        DoorKey const key{ go->GetMapId(), go->GetInstanceId(), entry.guid };
+        if (entry.snapshot != liveSnap || HasDoorEventSince(key, entry.firstSeenTime))
         {
             entry.snapshot = liveSnap;
             entry.firstSeenTime = now;
@@ -1640,7 +1642,7 @@ void AnticheatMgr::RefreshSeenDoors(Player const* player, AnticheatData& data, M
             continue;
 
         GameObject const* go = obj->ToGameObject();
-        if (!go || !IsTrackableClosedDoor(player, go) || go->GetExactDistSq(player) > 2500.0f)
+        if (!go || go->GetExactDistSq(player) > 2500.0f || !IsTrackableClosedDoor(player, go))
             continue;
 
         if (std::any_of(seenDoors.begin(), seenDoors.end(), [&](auto const& e) { return e.guid == guid; }))
@@ -1648,6 +1650,13 @@ void AnticheatMgr::RefreshSeenDoors(Player const* player, AnticheatData& data, M
 
         seenDoors.push_back({ guid, MakeDoorSnapshot(go), now, runTime });
     }
+}
+
+bool AnticheatMgr::HasDoorEventSince(DoorKey const& key, Milliseconds since) const
+{
+    std::shared_lock lock(_doorStateMutex);
+    auto const itr = _doorEvents.find(key);
+    return itr != _doorEvents.end() && itr->second.lastEventTime >= since;
 }
 
 bool AnticheatMgr::IsDoorEventBlocking(DoorKey const& key, Milliseconds now, Milliseconds grace) const

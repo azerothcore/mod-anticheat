@@ -36,7 +36,6 @@
 #include "Opcodes.h"
 #include "ServerScript.h"
 #include "SharedDefines.h"
-#include "Spell.h"
 #include "SpellInfo.h"
 #include "WorldPacket.h"
 

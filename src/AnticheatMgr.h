@@ -185,6 +185,7 @@ class AnticheatMgr
 
         void MarkDoorEvent(DoorKey const& key, bool blockUntilStateChange, bool clearBlock);
         void RefreshSeenDoors(Player const* player, AnticheatData& data, Milliseconds now) const;
+        [[nodiscard]] bool HasDoorEventSince(DoorKey const& key, Milliseconds since) const;
         [[nodiscard]] bool IsDoorEventBlocking(DoorKey const& key, Milliseconds now, Milliseconds grace) const;
 
         [[nodiscard]] uint32 GetTeleportSkillCooldownDurationInMS(Player* player) const;
