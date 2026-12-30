@@ -1303,7 +1303,7 @@ void AnticheatMgr::NoFallDamageDetection(Player* player, MovementInfo movementIn
     float zDiff = fabs(lastZ - newZ);
     int32 safe_fall = player->GetTotalAuraModifier(SPELL_AURA_SAFE_FALL);
     float damageperc = 0.018f * (zDiff - safe_fall) - 0.2426f;
-    uint32 damage = (uint32)(damageperc * player->GetMaxHealth() * sWorld->getRate(RATE_DAMAGE_FALL));
+    uint32 damage = (uint32)(damageperc * player->GetMaxHealth() * sWorld->getFloatConfig(RATE_DAMAGE_FALL));
 
     // in the Player::Handlefall 14.57f is used to calculated the damageperc formula below to 0 for fall damamge
 
