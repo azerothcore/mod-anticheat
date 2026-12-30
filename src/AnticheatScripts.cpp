@@ -193,6 +193,10 @@ public:
             return;
 
         uint16 const opcode = packet.GetOpcode();
+        // The camera can go away and come back before the next update of the player
+        if (opcode == SMSG_TRIGGER_CINEMATIC && session)
+            sAnticheatMgr->OnPlayerTeleportOrMapChange(session->GetPlayer());
+
         if (opcode != SMSG_GAMEOBJECT_CUSTOM_ANIM && opcode != SMSG_GAMEOBJECT_DESPAWN_ANIM)
             return;
 
