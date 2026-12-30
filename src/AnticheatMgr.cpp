@@ -28,6 +28,7 @@
 #include "Log.h"
 #include "MapMgr.h"
 #include "Player.h"
+#include "PlayerMovementMgr.h"
 #include "Configuration/Config.h"
 #include "SpellAuras.h"
 #include "DatabaseEnv.h"
@@ -562,7 +563,7 @@ void AnticheatMgr::SpeedHackDetection(Player* player, MovementInfo movementInfo)
     {
         if (clientSpeedRate > speedRate * 1.05f)
         {
-            if (!player->CanTeleport())
+            if (!player->GetMovementMgr().CanTeleport())
             {
                 if (sConfigMgr->GetOption<bool>("Anticheat.WriteLog", true))
                 {
@@ -952,7 +953,7 @@ void AnticheatMgr::TeleportHackDetection(Player* player, MovementInfo movementIn
 
     if (player->duel)
     {
-        if ((xDiff >= 50.0f || yDiff >= 50.0f) && !player->CanTeleport())
+        if ((xDiff >= 50.0f || yDiff >= 50.0f) && !player->GetMovementMgr().CanTeleport())
         {
             Player* opponent = player->duel->Opponent;
 
@@ -975,11 +976,11 @@ void AnticheatMgr::TeleportHackDetection(Player* player, MovementInfo movementIn
             BuildReport(player, TELEPORT_HACK_REPORT, movementInfo);
             BuildReport(opponent, TELEPORT_HACK_REPORT, movementInfo);
         }
-        else if (player->CanTeleport())
-            player->SetCanTeleport(false);
+        else if (player->GetMovementMgr().CanTeleport())
+            player->GetMovementMgr().SetCanTeleport(false);
     }
 
-    if ((xDiff >= 50.0f || yDiff >= 50.0f) && !player->CanTeleport() && !player->IsBeingTeleported())
+    if ((xDiff >= 50.0f || yDiff >= 50.0f) && !player->GetMovementMgr().CanTeleport() && !player->GetMovementMgr().IsBeingTeleported())
     {
         if (sConfigMgr->GetOption<bool>("Anticheat.WriteLog", true))
         {
@@ -1006,13 +1007,13 @@ void AnticheatMgr::TeleportHackDetection(Player* player, MovementInfo movementIn
                         ChatHandler(p->GetSession()).PSendModuleSysMessage(modulestring, LANG_ANTICHEAT_COUNTERMEASURE, str, player->GetName(), player->GetName());
                     });
             }
-            player->TeleportTo(player->GetMapId(), lastX, lastY, lastZ, player->GetOrientation());
+            player->GetMovementMgr().TeleportTo(player->GetMapId(), lastX, lastY, lastZ, player->GetOrientation());
             BuildReport(player, COUNTER_MEASURES_REPORT, movementInfo);
         }
         BuildReport(player, TELEPORT_HACK_REPORT, movementInfo);
     }
-    else if (player->CanTeleport())
-        player->SetCanTeleport(false);
+    else if (player->GetMovementMgr().CanTeleport())
+        player->GetMovementMgr().SetCanTeleport(false);
 }
 
 void AnticheatMgr::IgnoreControlHackDetection(Player* player, MovementInfo movementInfo, uint32 opcode)
@@ -1336,7 +1337,7 @@ static bool CanAnswerKnockback(Player const* player)
 {
     WorldSession const* session = player->GetSession();
     if (!session || session->IsSocketClosed() || player->IsGameMaster() || !player->IsInWorld() ||
-        player->IsAwaitingTeleportAck() || !player->IsAlive() || player->m_mover != player ||
+        player->GetMovementMgr().IsAwaitingTeleportAck() || !player->IsAlive() || player->m_mover != player ||
         !player->IsClientControlled(player) || player->IsInFlight() || player->GetTransport() || player->GetVehicle())
         return false;
 
@@ -1632,7 +1633,7 @@ void AnticheatMgr::CheckStartPositions(Player* player, MovementInfo movementInfo
                     });
             }
             BuildReport(player, COUNTER_MEASURES_REPORT, movementInfo);
-            player->TeleportTo(player->GetMapId(), startPos->GetPositionX(), startPos->GetPositionY(), startPos->GetPositionZ(), startPos->GetOrientation());
+            player->GetMovementMgr().TeleportTo(player->GetMapId(), startPos->GetPositionX(), startPos->GetPositionY(), startPos->GetPositionZ(), startPos->GetOrientation());
         }
     }
 }
@@ -1786,7 +1787,7 @@ void AnticheatMgr::HandlePlayerLogin(Player* player)
     CharacterDatabase.Execute("DELETE FROM `players_reports_status` WHERE `guid` = {}", player->GetGUID().GetCounter());
     // we initialize the pos of lastMovementPosition var.
     m_Players[player->GetGUID()].GetKnockbackState().ResetSession(player->GetSession(), _kbEnabledCount,
-        !player->IsBeingTeleportedFar());
+        !player->GetMovementMgr().IsBeingTeleportedFar());
     m_Players[player->GetGUID()].SetPosition(player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), player->GetOrientation(), player->GetMapId());
 
     if (CharacterDatabase.Query("SELECT 0 FROM `daily_players_reports` WHERE `guid` = {};", player->GetGUID().GetCounter()))
@@ -2025,7 +2026,7 @@ void AnticheatMgr::BuildReport(Player* player, ReportTypes reportType, Optional<
         //WorldLocation loc = WorldLocation(35, -98.0155, 149.8360,-40.3827, 3.2f);// Alliance Jail Stormwind Stockade Location
         //WorldLocation loc = WorldLocation(0, -11139.1845, -1742.4421, -29.7365, 3.2f);// Horde Jail The Pit of Criminals Location
 
-        player->TeleportTo(loc);
+        player->GetMovementMgr().TeleportTo(loc);
         player->SetHomebind(loc, 876); // GM Jail Homebind location
         player->CastSpell(player, SHACKLES); // Shackle him in place to ensure no exploit happens for jail break attempt
 
