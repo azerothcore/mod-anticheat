@@ -71,6 +71,9 @@ public:
     {
         if (sConfigMgr->GetOption<bool>("Anticheat.OpAckOrderHack", true) && sConfigMgr->GetOption<bool>("Anticheat.Enabled", true))
             sAnticheatMgr->AckUpdate(player, diff);
+
+        if (sAnticheatMgr->IsDoorHackEnabled())
+            sAnticheatMgr->DropUnseenDoors(player);
     }
 
     void OnPlayerMapChanged(Player* player) override

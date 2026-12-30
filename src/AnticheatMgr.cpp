@@ -25,6 +25,7 @@
 #include "AnticheatMgr.h"
 #include "BanMgr.h"
 #include "Chat.h"
+#include "CinematicMgr.h"
 #include "Log.h"
 #include "MapMgr.h"
 #include "Player.h"
@@ -1652,6 +1653,28 @@ void AnticheatMgr::RefreshSeenDoors(Player const* player, AnticheatData& data, M
     }
 }
 
+// Every update: the client removes a door it no longer sees and loads it again later, without any event of the door.
+void AnticheatMgr::DropUnseenDoors(Player const* player)
+{
+    auto const itr = m_Players.find(player->GetGUID());
+    if (itr == m_Players.end() || itr->second.GetSeenDoors().empty())
+        return;
+
+    AnticheatData& data = itr->second;
+    VisibleWorldObjectsMap const* visibleMap = player->GetObjectVisibilityContainer().GetVisibleWorldObjectsMap();
+    if (!visibleMap || player->GetSeer() != player || player->GetGuidValue(PLAYER_FARSIGHT) ||
+        player->GetCinematicMgr().IsOnCinematic() || data.GetLastPhaseMask() != player->GetPhaseMask())
+    {
+        data.ClearSeenDoors();
+        return;
+    }
+
+    std::erase_if(data.GetSeenDoors(), [&](AnticheatData::SeenDoor const& entry)
+    {
+        return !visibleMap->contains(entry.guid);
+    });
+}
+
 bool AnticheatMgr::HasDoorEventSince(DoorKey const& key, Milliseconds since) const
 {
     std::shared_lock lock(_doorStateMutex);
@@ -1821,6 +1844,18 @@ void AnticheatMgr::DoorHackDetection(Player* player, MovementInfo const& movemen
         return;
     }
 
+    Milliseconds const runTime = data.GetClientRunTime();
+    auto isKnownLongEnough = [&](AnticheatData::SeenDoor const& entry)
+    {
+        return (now - entry.firstSeenTime) >= grace &&
+            (runTime - entry.firstSeenRunTime) >= DOOR_CLIENT_RUN_TIME;
+    };
+    if (std::none_of(seenDoors.begin(), seenDoors.end(), isKnownLongEnough))
+    {
+        resetAnchor();
+        return;
+    }
+
     float const collisionHeight = player->GetCollisionHeight();
     float const chestOffset = collisionHeight * 0.5f;
     float const fromX = anchorPos.GetPositionX();
@@ -1885,10 +1920,9 @@ void AnticheatMgr::DoorHackDetection(Player* player, MovementInfo const& movemen
     GameObject const* blockedDoor = nullptr;
     bool keepAnchor = false;
 
-    Milliseconds const runTime = data.GetClientRunTime();
     for (auto const& entry : seenDoors)
     {
-        if ((now - entry.firstSeenTime) < grace || (runTime - entry.firstSeenRunTime) < DOOR_CLIENT_RUN_TIME)
+        if (!isKnownLongEnough(entry))
             continue;
 
         auto const visItr = visibleMap->find(entry.guid);

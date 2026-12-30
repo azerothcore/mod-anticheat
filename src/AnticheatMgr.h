@@ -106,6 +106,7 @@ class AnticheatMgr
         void HandlePlayerLogout(Player* player);
         void OnConfigLoad();
         [[nodiscard]] bool IsDoorHackEnabled() const { return _detectDoorHack.load(std::memory_order_relaxed); }
+        void DropUnseenDoors(Player const* player);
         void OnPlayerTeleportOrMapChange(Player* player);
         void OnDoorEvent(GameObject const* go, bool clearBlock);
         void OnGameObjectRemoved(GameObject const* go);
