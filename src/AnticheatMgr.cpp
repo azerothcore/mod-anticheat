@@ -23,6 +23,7 @@
  */
 
 #include "AnticheatMgr.h"
+#include "AccountMgr.h"
 #include "BanMgr.h"
 #include "Chat.h"
 #include "Log.h"
