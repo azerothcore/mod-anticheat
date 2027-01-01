@@ -32,9 +32,17 @@
 #include "Chat.h"
 #include "ObjectGuid.h"
 #include "EventEmitter.h"
+#include "Duration.h"
+#include <atomic>
+#include <cstddef>
+#include <shared_mutex>
+#include <unordered_map>
 
 class Player;
 class AnticheatData;
+class GameObject;
+class Spell;
+class WorldSession;
 
 enum ReportTypes : uint8
 {
@@ -52,7 +60,8 @@ enum ReportTypes : uint8
     ANTIKNOCK_BACK_HACK_REPORT = 11,
     NO_FALL_DAMAGE_HACK_REPORT = 12,
     OP_ACK_HACK_REPORT = 13,
-    COUNTER_MEASURES_REPORT = 14
+    COUNTER_MEASURES_REPORT = 14,
+    DOOR_HACK_REPORT = 15
    // MAX_REPORT_TYPES
 };
 
@@ -95,6 +104,14 @@ class AnticheatMgr
         void SavePlayerDataDaily(Player* player);
         void HandlePlayerLogin(Player* player);
         void HandlePlayerLogout(Player* player);
+        void OnConfigLoad();
+        [[nodiscard]] bool IsDoorHackEnabled() const { return _detectDoorHack.load(std::memory_order_relaxed); }
+        void DropUnseenDoors(Player const* player);
+        void OnPlayerTeleportOrMapChange(Player* player);
+        void OnDoorEvent(GameObject const* go, bool clearBlock);
+        void OnGameObjectRemoved(GameObject const* go);
+        void OnOpenLockSpellCast(Spell const* spell);
+        void OnDoorPacketSent(WorldSession const* session, ObjectGuid guid);
         void AckUpdate(Player* player, uint32 diff);
         void DoActions(Player* player);
 
@@ -128,6 +145,7 @@ class AnticheatMgr
         void AntiSwimHackDetection(Player* player, MovementInfo movementInfo, uint32 opcode);
         void AntiKnockBackHackDetection(Player* player, MovementInfo movementInfo);
         void NoFallDamageDetection(Player* player, MovementInfo movementInfo);
+        void DoorHackDetection(Player* player, MovementInfo const& movementInfo, uint32 opcode);
         void BGreport(Player* player, MovementInfo movementInfo);
         void CheckStartPositions(Player* player, MovementInfo movementInfo);
         void BGStartExploit(Player* player, MovementInfo movementInfo);
@@ -140,6 +158,37 @@ class AnticheatMgr
         [[nodiscard]] uint32 GetMaximumReportInChatThresholdConfigFromReportType(ReportTypes reportType);
         void BuildAndSendReportToIngameGameMasters(Player* player, ReportTypes reportType, Optional<MovementInfo> optMovementInfo);
 
+        struct DoorKey
+        {
+            uint32 mapId;
+            uint32 instanceId;
+            ObjectGuid guid;
+
+            bool operator==(DoorKey const& other) const = default;
+        };
+
+        struct DoorKeyHash
+        {
+            std::size_t operator()(DoorKey const& key) const noexcept
+            {
+                std::size_t h1 = std::hash<uint32>{}(key.mapId);
+                std::size_t h2 = std::hash<uint32>{}(key.instanceId);
+                std::size_t h3 = std::hash<ObjectGuid>{}(key.guid);
+                return h1 ^ (h2 << 1) ^ (h3 << 2);
+            }
+        };
+
+        struct DoorEvent
+        {
+            Milliseconds lastEventTime;
+            bool blockedUntilStateChange;
+        };
+
+        void MarkDoorEvent(DoorKey const& key, bool blockUntilStateChange, bool clearBlock);
+        void RefreshSeenDoors(Player const* player, AnticheatData& data, Milliseconds now) const;
+        [[nodiscard]] bool HasDoorEventSince(DoorKey const& key, Milliseconds since) const;
+        [[nodiscard]] bool IsDoorEventBlocking(DoorKey const& key, Milliseconds now, Milliseconds grace) const;
+
         [[nodiscard]] uint32 GetTeleportSkillCooldownDurationInMS(Player* player) const;
         [[nodiscard]] float GetTeleportSkillDistanceInYards(Player* player) const;
         [[nodiscard]] float GetPlayerCurrentSpeedRate(Player* player) const;
@@ -147,6 +196,10 @@ class AnticheatMgr
         std::array<Position, PVP_TEAMS_COUNT> _startPosition;
         Position const* GetTeamStartPosition(TeamId teamId) const;
         AnticheatPlayersDataMap m_Players;                        ///< Player data
+        std::atomic<bool> _detectDoorHack{false};
+        std::atomic<int64> _doorHackEnabledTimeMs{0};
+        mutable std::shared_mutex _doorStateMutex;
+        std::unordered_map<DoorKey, DoorEvent, DoorKeyHash> _doorEvents;
 };
 
 #define sAnticheatMgr AnticheatMgr::instance()

@@ -24,7 +24,7 @@
 
 #include "AnticheatData.h"
 
-AnticheatData::AnticheatData()
+AnticheatData::AnticheatData() : doorResetPending(false)
 {
     lastOpcode = 0;
     lastSpeedRate = 0.0f;
@@ -39,6 +39,17 @@ AnticheatData::AnticheatData()
     creationTime = 0;
     hasDailyReport = false;
     justUsedMovementSpell = false;
+    lastPhaseMask = 0;
+    lastMoveServerTime = 0ms;
+    lastLagTime = 0ms;
+    lastSession = nullptr;
+    lastInstanceId = 0;
+    lastDoorRefreshTime = 0ms;
+    clientRunTime = 0ms;
+    doorEnabledTimeMs = 0;
+    doorAnchorDirFlags = 0;
+    hasDoorAnchor = false;
+    inKnockback = false;
 }
 
 AnticheatData::~AnticheatData()
