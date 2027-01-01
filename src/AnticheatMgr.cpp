@@ -23,14 +23,17 @@
  */
 
 #include "AnticheatMgr.h"
+#include "AccountMgr.h"
 #include "BanMgr.h"
 #include "Chat.h"
 #include "Log.h"
 #include "MapMgr.h"
 #include "Player.h"
+#include "PlayerMovementMgr.h"
 #include "Configuration/Config.h"
 #include "SpellAuras.h"
 #include "DatabaseEnv.h"
+#include "WorldConfig.h"
 #include "WorldSessionMgr.h"
 
 std::string modulestring = "anticheat";
@@ -555,7 +558,7 @@ void AnticheatMgr::SpeedHackDetection(Player* player, MovementInfo movementInfo)
     {
         if (clientSpeedRate > speedRate * 1.05f)
         {
-            if (!player->CanTeleport())
+            if (!player->GetMovementMgr().CanTeleport())
             {
                 if (sConfigMgr->GetOption<bool>("Anticheat.WriteLog", true))
                 {
@@ -945,7 +948,7 @@ void AnticheatMgr::TeleportHackDetection(Player* player, MovementInfo movementIn
 
     if (player->duel)
     {
-        if ((xDiff >= 50.0f || yDiff >= 50.0f) && !player->CanTeleport())
+        if ((xDiff >= 50.0f || yDiff >= 50.0f) && !player->GetMovementMgr().CanTeleport())
         {
             Player* opponent = player->duel->Opponent;
 
@@ -968,11 +971,11 @@ void AnticheatMgr::TeleportHackDetection(Player* player, MovementInfo movementIn
             BuildReport(player, TELEPORT_HACK_REPORT, movementInfo);
             BuildReport(opponent, TELEPORT_HACK_REPORT, movementInfo);
         }
-        else if (player->CanTeleport())
-            player->SetCanTeleport(false);
+        else if (player->GetMovementMgr().CanTeleport())
+            player->GetMovementMgr().SetCanTeleport(false);
     }
 
-    if ((xDiff >= 50.0f || yDiff >= 50.0f) && !player->CanTeleport() && !player->IsBeingTeleported())
+    if ((xDiff >= 50.0f || yDiff >= 50.0f) && !player->GetMovementMgr().CanTeleport() && !player->GetMovementMgr().IsBeingTeleported())
     {
         if (sConfigMgr->GetOption<bool>("Anticheat.WriteLog", true))
         {
@@ -999,13 +1002,13 @@ void AnticheatMgr::TeleportHackDetection(Player* player, MovementInfo movementIn
                         ChatHandler(p->GetSession()).PSendModuleSysMessage(modulestring, LANG_ANTICHEAT_COUNTERMEASURE, str, player->GetName(), player->GetName());
                     });
             }
-            player->TeleportTo(player->GetMapId(), lastX, lastY, lastZ, player->GetOrientation());
+            player->GetMovementMgr().TeleportTo(player->GetMapId(), lastX, lastY, lastZ, player->GetOrientation());
             BuildReport(player, COUNTER_MEASURES_REPORT, movementInfo);
         }
         BuildReport(player, TELEPORT_HACK_REPORT, movementInfo);
     }
-    else if (player->CanTeleport())
-        player->SetCanTeleport(false);
+    else if (player->GetMovementMgr().CanTeleport())
+        player->GetMovementMgr().SetCanTeleport(false);
 }
 
 void AnticheatMgr::IgnoreControlHackDetection(Player* player, MovementInfo movementInfo, uint32 opcode)
@@ -1258,7 +1261,7 @@ void AnticheatMgr::AntiKnockBackHackDetection(Player* player, MovementInfo movem
 
     //if a knockback helper is not passed then we ignore
     //if player has root state we ignore, knock back does not break root
-    if (!player->CanKnockback() || player->HasUnitState(UNIT_STATE_ROOT))
+    if (!player->GetMovementMgr().CanKnockback() || player->HasUnitState(UNIT_STATE_ROOT))
         return;
 
     ObjectGuid key = player->GetGUID();
@@ -1273,8 +1276,8 @@ void AnticheatMgr::AntiKnockBackHackDetection(Player* player, MovementInfo movem
         }
         BuildReport(player, ANTIKNOCK_BACK_HACK_REPORT, movementInfo);
     }
-    else if (player->CanKnockback())
-        player->SetCanKnockback(false);
+    else if (player->GetMovementMgr().CanKnockback())
+        player->GetMovementMgr().SetCanKnockback(false);
 }
 
 // basic detection
@@ -1301,7 +1304,7 @@ void AnticheatMgr::NoFallDamageDetection(Player* player, MovementInfo movementIn
     float zDiff = fabs(lastZ - newZ);
     int32 safe_fall = player->GetTotalAuraModifier(SPELL_AURA_SAFE_FALL);
     float damageperc = 0.018f * (zDiff - safe_fall) - 0.2426f;
-    uint32 damage = (uint32)(damageperc * player->GetMaxHealth() * sWorld->getRate(RATE_DAMAGE_FALL));
+    uint32 damage = (uint32)(damageperc * player->GetMaxHealth() * sWorld->getFloatConfig(RATE_DAMAGE_FALL));
 
     // in the Player::Handlefall 14.57f is used to calculated the damageperc formula below to 0 for fall damamge
 
@@ -1385,7 +1388,7 @@ void AnticheatMgr::CheckStartPositions(Player* player, MovementInfo movementInfo
                     });
             }
             BuildReport(player, COUNTER_MEASURES_REPORT, movementInfo);
-            player->TeleportTo(player->GetMapId(), startPos->GetPositionX(), startPos->GetPositionY(), startPos->GetPositionZ(), startPos->GetOrientation());
+            player->GetMovementMgr().TeleportTo(player->GetMapId(), startPos->GetPositionX(), startPos->GetPositionY(), startPos->GetPositionZ(), startPos->GetOrientation());
         }
     }
 }
@@ -1776,7 +1779,7 @@ void AnticheatMgr::BuildReport(Player* player, ReportTypes reportType, Optional<
         //WorldLocation loc = WorldLocation(35, -98.0155, 149.8360,-40.3827, 3.2f);// Alliance Jail Stormwind Stockade Location
         //WorldLocation loc = WorldLocation(0, -11139.1845, -1742.4421, -29.7365, 3.2f);// Horde Jail The Pit of Criminals Location
 
-        player->TeleportTo(loc);
+        player->GetMovementMgr().TeleportTo(loc);
         player->SetHomebind(loc, 876); // GM Jail Homebind location
         player->CastSpell(player, SHACKLES); // Shackle him in place to ensure no exploit happens for jail break attempt
 
