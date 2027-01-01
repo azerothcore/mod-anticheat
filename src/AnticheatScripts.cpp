@@ -30,6 +30,7 @@
 #include "Player.h"
 #include "Timer.h"
 #include "GameTime.h"
+#include "ServerScript.h"
 #include "WorldSessionMgr.h"
 
 Seconds resetTime = 0s;
@@ -38,7 +39,14 @@ Seconds lastIterationPlayer = GameTime::GetUptime() + 30s; //TODO: change 30 sec
 class AnticheatPlayerScript : public PlayerScript
 {
 public:
-    AnticheatPlayerScript() : PlayerScript("AnticheatPlayerScript", { PLAYERHOOK_ON_LOGOUT, PLAYERHOOK_ON_LOGIN, PLAYERHOOK_ON_UPDATE }) { }
+    AnticheatPlayerScript() : PlayerScript("AnticheatPlayerScript",
+        { PLAYERHOOK_ON_LOGOUT, PLAYERHOOK_ON_LOGIN, PLAYERHOOK_ON_BEFORE_TELEPORT, PLAYERHOOK_ON_UPDATE }) { }
+
+    bool OnPlayerBeforeTeleport(Player* player, uint32, float, float, float, float, uint32, Unit*) override
+    {
+        sAnticheatMgr->ResetKnockbackState(player);
+        return true;
+    }
 
     void OnPlayerLogout(Player* player) override
     {
@@ -57,6 +65,8 @@ public:
     {
         if (sConfigMgr->GetOption<bool>("Anticheat.OpAckOrderHack", true) && sConfigMgr->GetOption<bool>("Anticheat.Enabled", true))
             sAnticheatMgr->AckUpdate(player, diff);
+
+        sAnticheatMgr->KnockbackUpdate(player);
     }
 };
 
@@ -90,6 +100,7 @@ public:
 
     void OnAfterConfigLoad(bool /* reload */) override // unusued parameter
     {
+        sAnticheatMgr->UpdateKnockbackConfig();
         LOG_INFO("module", "AnticheatModule Loaded.");
     }
 
@@ -111,9 +122,31 @@ public:
     }
 };
 
+class AnticheatKnockBackServerScript : public ServerScript
+{
+public:
+    AnticheatKnockBackServerScript() : ServerScript("AnticheatKnockBackServerScript",
+        { SERVERHOOK_ON_PACKET_SENT, SERVERHOOK_CAN_PACKET_RECEIVE }) { }
+
+    void OnPacketSent(WorldSession* session, WorldPacket const& packet) override
+    {
+        if (sAnticheatMgr->IsAntiKnockBackEnabled())
+            sAnticheatMgr->OnPacketSent(session, packet);
+    }
+
+    bool CanPacketReceive(WorldSession* session, WorldPacket const& packet) override
+    {
+        if (sAnticheatMgr->IsAntiKnockBackEnabled())
+            sAnticheatMgr->OnPacketReceived(session, packet);
+
+        return true;
+    }
+};
+
 void startAnticheatScripts()
 {
     new AnticheatWorldScript();
     new AnticheatPlayerScript();
     new AnticheatMovementHandlerScript();
+    new AnticheatKnockBackServerScript();
 }

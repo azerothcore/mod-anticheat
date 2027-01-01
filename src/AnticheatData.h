@@ -26,6 +26,36 @@
 #define SC_ACDATA_H
 
 #include "AnticheatMgr.h"
+#include "Optional.h"
+
+class WorldSession;
+
+struct KnockbackState
+{
+    Optional<uint32> counter;
+    Optional<uint32> highestAck;
+    uint8 stage = 0;
+    uint32 syncCounter = 0;
+    uint32 enabledCount = 0;
+    // The client has not confirmed a map change yet
+    bool mapChangeOpen = false;
+    // False for the rest of the session once answers from an old map could be taken for new ones
+    bool trusted = false;
+    // Only compared, never dereferenced: the counters above belong to this session
+    WorldSession const* session = nullptr;
+
+    void Reset() { counter.reset(); stage = 0; syncCounter = 0; }
+    void ResetSession(WorldSession const* s, uint32 count, bool isTrusted)
+    {
+        Reset();
+        session = s;
+        highestAck.reset();
+        enabledCount = count;
+        mapChangeOpen = false;
+        trusted = isTrusted;
+    }
+    [[nodiscard]] bool IsAnswered(uint32 c) const { return highestAck && c <= *highestAck; }
+};
 
 #define MAX_REPORT_TYPES 15
 
@@ -74,6 +104,8 @@ public:
 
     [[nodiscard]] bool GetJustUsedMovementSpell() const { return justUsedMovementSpell; }
     void SetJustUsedMovementSpell(bool value) { justUsedMovementSpell = value; }
+
+    KnockbackState& GetKnockbackState() { return knockback; }
 private:
     uint32 lastOpcode;
     MovementInfo lastMovementInfo;
@@ -87,6 +119,7 @@ private:
     uint32 tempReportsTimer[MAX_REPORT_TYPES];
     bool hasDailyReport;
     bool justUsedMovementSpell;
+    KnockbackState knockback;
 };
 
 #endif
