@@ -25,16 +25,23 @@
 #ifndef SC_ACMGR_H
 #define SC_ACMGR_H
 
-#include "Common.h"
-#include "SharedDefines.h"
-#include "ScriptMgr.h"
-#include "AnticheatData.h"
 #include "Chat.h"
-#include "ObjectGuid.h"
+#include "Common.h"
 #include "EventEmitter.h"
+#include "ObjectGuid.h"
+#include "ScriptMgr.h"
+#include "SharedDefines.h"
+#include "AnticheatData.h" // Depends on MovementInfo from core headers above via circular include
+#include <array>
+#include <atomic>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 class Player;
 class AnticheatData;
+class WorldPacket;
+class WorldSession;
 
 enum ReportTypes : uint8
 {
@@ -59,19 +66,29 @@ enum ReportTypes : uint8
 // GUID is the key.
 typedef std::map<ObjectGuid, AnticheatData> AnticheatPlayersDataMap;
 
-class ServerOrderData
+constexpr uint32 ACK_CHECK_INTERVAL = 4000;
+constexpr std::size_t ORDER_BUCKET_COUNT = 64;
+constexpr std::size_t MAX_PENDING_ORDERS_PER_PLAYER = 64;
+
+struct PendingMoveOrder
 {
-public:
-    ServerOrderData(uint32 serv, uint32 resp) : serverOpcode1(serv), serverOpcode2(0), clientResp(resp), lastSent(0), lastRcvd(0), counter(0) {}
-    ServerOrderData(uint32 serv1, uint32 serv2, uint32 resp) : serverOpcode1(serv1), serverOpcode2(serv2), clientResp(resp), lastSent(0), lastRcvd(0), counter(0) {}
+    ObjectGuid MoverGuid;
+    uint16 ExpectedAckOpcode;
+    uint32 Counter;
+    uint32 SentTime;
+};
 
-    uint32 serverOpcode1;
-    uint32 serverOpcode2;
-    uint32 clientResp;
+struct PlayerOrderState
+{
+    std::vector<PendingMoveOrder> PendingOrders;
+    uint32 CheckTimer = ACK_CHECK_INTERVAL;
+};
 
-    uint32 lastSent;
-    uint32 lastRcvd;
-    int32 counter;
+struct alignas(64) PlayerOrderBucket
+{
+    std::atomic<uint32> PendingCount{ 0 };
+    std::mutex Mutex;
+    std::unordered_map<ObjectGuid, PlayerOrderState> Players;
 };
 
 class AnticheatMgr
@@ -93,15 +110,22 @@ class AnticheatMgr
         void StartHackDetection(Player* player, MovementInfo movementInfo, uint32 opcode);
         void SavePlayerData(Player* player);
         void SavePlayerDataDaily(Player* player);
+        void LoadConfig();
+        [[nodiscard]] bool IsOpAckTrackingEnabled() const
+        {
+            return _enabled.load(std::memory_order_relaxed) &&
+                _opAckOrderHackEnabled.load(std::memory_order_relaxed);
+        }
+
         void HandlePlayerLogin(Player* player);
         void HandlePlayerLogout(Player* player);
+        void HandlePlayerMapChanged(Player* player);
         void AckUpdate(Player* player, uint32 diff);
-        void DoActions(Player* player);
 
         // orders
-        void OrderSent(WorldPacket const* data);
-        void CheckForOrderAck(uint32 opcode);
-        std::vector<ServerOrderData> _opackorders; // Packets sent by server, triggering *_ACK from client
+        void OrderSent(WorldSession* session, WorldPacket const& packet);
+        void CheckForOrderAck(WorldSession* session, WorldPacket const& packet);
+        void ClearPendingOrders(ObjectGuid guid);
 
         uint32 GetTotalReports(ObjectGuid guid);
         float GetAverage(ObjectGuid guid);
@@ -143,10 +167,16 @@ class AnticheatMgr
         [[nodiscard]] uint32 GetTeleportSkillCooldownDurationInMS(Player* player) const;
         [[nodiscard]] float GetTeleportSkillDistanceInYards(Player* player) const;
         [[nodiscard]] float GetPlayerCurrentSpeedRate(Player* player) const;
-        uint32 _updateCheckTimer = 4000;
+        [[nodiscard]] bool IsPlayerExemptFromAnticheat(Player const* player) const;
+        [[nodiscard]] PlayerOrderBucket& GetOrderBucket(ObjectGuid guid);
         std::array<Position, PVP_TEAMS_COUNT> _startPosition;
         Position const* GetTeamStartPosition(TeamId teamId) const;
         AnticheatPlayersDataMap m_Players;                        ///< Player data
+        std::array<PlayerOrderBucket, ORDER_BUCKET_COUNT> _orderBuckets;
+        std::atomic<bool> _enabled{ true };
+        std::atomic<bool> _opAckOrderHackEnabled{ true };
+        std::atomic<bool> _enabledOnGmAccounts{ false };
+        std::atomic<bool> _writeLog{ true };
 };
 
 #define sAnticheatMgr AnticheatMgr::instance()
